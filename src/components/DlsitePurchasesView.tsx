@@ -1,0 +1,1481 @@
+import {
+  ArrowLeft,
+  BookOpen,
+  Captions,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Cloud,
+  Copy,
+  Download,
+  ExternalLink,
+  FileText,
+  FileUp,
+  Folder,
+  FolderOpen,
+  FolderUp,
+  HardDrive,
+  Image as ImageIcon,
+  KeyRound,
+  LogIn,
+  LogOut,
+  Music,
+  Play,
+  RefreshCw,
+  Square,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  api,
+  isTauriRuntime,
+  pickDirectoryPath,
+  pickSubtitleFiles,
+  pickSubtitleFolder,
+  pickSubtitlePath,
+} from '../api/bridge';
+import type {
+  AppSettings,
+  DlsiteAccountStatus,
+  DlsitePlayTreeResponse,
+  DlsitePurchasedWork,
+  DlsitePurchaseQuery,
+  DownloadTaskState,
+  FileTreeNode,
+  MediaEntry,
+  TextPreview,
+  WorkDetail,
+} from '../types';
+import {
+  ageRatingLabel,
+  buildFileTree,
+  dlsiteWorkUrl,
+  formatBytes,
+  formatDuration,
+  getSiblingEntriesByKind,
+  workTypeLabel,
+} from '../utils/format';
+import { CoverBadges } from './CoverBadges';
+import { useContextMenu, type ContextMenuItem } from './ContextMenu';
+
+interface DlsitePurchasesViewProps {
+  search: string;
+  account: DlsiteAccountStatus;
+  settings: AppSettings;
+  downloads: Record<string, DownloadTaskState>;
+  playingFileId: number | null;
+  focusWorkCode?: string | null;
+  onConsumeFocusWorkCode?: () => void;
+  onPurchaseContextMenu?: (
+    e: React.MouseEvent,
+    purchase: DlsitePurchasedWork,
+  ) => void;
+  onAccountChange: (status: DlsiteAccountStatus) => void;
+  onSettingsChange: (next: AppSettings) => Promise<void>;
+  onOpenLocalWork: (workId: number) => void;
+  onPlayAudio: (
+    work: WorkDetail,
+    track: MediaEntry,
+    queue: MediaEntry[],
+    resumePosition?: number,
+  ) => void;
+  onOpenImageReader: (
+    work: WorkDetail,
+    images: MediaEntry[],
+    startIndex: number,
+  ) => void;
+  onOpenPdfReader: (work: WorkDetail, pdfEntry: MediaEntry) => void;
+  onOpenTextViewer: (preview: TextPreview) => void;
+  onDownloadStarted: (task: DownloadTaskState) => void;
+  onToast: (msg: string, kind?: 'success' | 'error' | 'info') => void;
+}
+
+function toVirtualWorkDetail(
+  purchase: DlsitePurchasedWork,
+  files: MediaEntry[],
+): WorkDetail {
+  return {
+    id: 0,
+    rootId: 0,
+    workCode: purchase.workCode,
+    sourceType: 'dlsite',
+    title: purchase.title,
+    originalTitle: null,
+    workType: purchase.workType,
+    dlsiteWorkType: purchase.dlsiteWorkType,
+    circleName: purchase.circleName,
+    circleId: purchase.circleId,
+    seriesName: null,
+    ageRating: purchase.ageRating,
+    releaseDate: purchase.releaseDate,
+    coverUrl: purchase.coverUrl || purchase.thumbUrl,
+    sourcePath: `dlsite-play://${purchase.workCode}`,
+    isArchive: false,
+    archiveFormat: null,
+    hasSubtitles: files.some(
+      (f) => f.kind === 'subtitle' || Boolean(f.mountedSubtitlePath),
+    ),
+    audioCount: files.filter((f) => !f.isDir && f.kind === 'audio').length,
+    imageCount: files.filter((f) => !f.isDir && f.kind === 'image').length,
+    pdfCount: files.filter((f) => !f.isDir && f.kind === 'pdf').length,
+    gameExeCount: 0,
+    totalDurationSec: files.reduce((acc, f) => acc + (f.durationSec || 0), 0),
+    totalSizeBytes: purchase.contentSizeBytes,
+    dlsiteRating: null,
+    dlsiteReviewCount: 0,
+    userRating: 0,
+    progressStatus: 'unplayed',
+    playCount: 0,
+    lastPlayedAt: null,
+    lastTrackId: null,
+    lastPositionSec: 0,
+    metadataScraped: true,
+    createdAt: purchase.purchasedAt || '',
+    updatedAt: purchase.updatedAt || '',
+    cvs: purchase.cvs,
+    tags: purchase.tags,
+    collections: [],
+    description: null,
+    notes: '',
+    launchTarget: null,
+    sampleImages: [],
+    illustrators: [],
+    scenarios: [],
+    files,
+  };
+}
+
+function downloadStatusText(st: DownloadTaskState['status']): string {
+  switch (st) {
+    case 'queued':
+      return '排队中';
+    case 'resolving':
+      return '解析链接';
+    case 'downloading':
+      return '下载中';
+    case 'scanning':
+      return '扫描入库';
+    case 'completed':
+      return '已完成';
+    case 'cancelled':
+      return '已取消';
+    case 'failed':
+      return '失败';
+    default:
+      return st;
+  }
+}
+
+export function DlsitePurchasesView({
+  search,
+  account,
+  settings,
+  downloads,
+  playingFileId,
+  focusWorkCode,
+  onConsumeFocusWorkCode,
+  onPurchaseContextMenu,
+  onAccountChange,
+  onSettingsChange,
+  onOpenLocalWork,
+  onPlayAudio,
+  onOpenImageReader,
+  onOpenPdfReader,
+  onOpenTextViewer,
+  onDownloadStarted,
+  onToast,
+}: DlsitePurchasesViewProps) {
+  const [workType, setWorkType] = useState('audio');
+  const { openMenu } = useContextMenu();
+  const [localStatus, setLocalStatus] = useState<'all' | 'local' | 'cloud_only'>('all');
+  const [sortBy, setSortBy] =
+    useState<DlsitePurchaseQuery['sortBy']>('purchased_at');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
+
+  const [items, setItems] = useState<DlsitePurchasedWork[]>([]);
+  const [total, setTotal] = useState(0);
+  const [localCount, setLocalCount] = useState(0);
+  const [cloudOnlyCount, setCloudOnlyCount] = useState(0);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(
+    account.lastSyncedAt,
+  );
+  const [loadingList, setLoadingList] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+
+  // Auth helpers
+  const [showCookieImport, setShowCookieImport] = useState(false);
+  const [cookieInput, setCookieInput] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+
+  // Selected purchased work detail / cloud play tree
+  const [selected, setSelected] = useState<DlsitePurchasedWork | null>(null);
+  const [playTree, setPlayTree] = useState<DlsitePlayTreeResponse | null>(null);
+  const [loadingTree, setLoadingTree] = useState(false);
+  const [expandedPaths, setExpandedPaths] = useState<Record<string, boolean>>({});
+
+  const refreshList = useCallback(async () => {
+    setLoadingList(true);
+    try {
+      const resp = await api.dlsiteListPurchases({
+        search: search.trim() || undefined,
+        workType: workType !== 'all' ? workType : undefined,
+        localStatus,
+        sortBy,
+        sortDir,
+        limit: 1000,
+        offset: 0,
+      });
+      setItems(resp.items);
+      setTotal(resp.total);
+      setLocalCount(resp.localCount);
+      setCloudOnlyCount(resp.cloudOnlyCount);
+      setLastSyncedAt(resp.lastSyncedAt);
+      if (selected) {
+        const refreshed = resp.items.find(
+          (i) => i.workCode === selected.workCode,
+        );
+        if (refreshed) setSelected(refreshed);
+      }
+    } catch (e) {
+      onToast(`加载已购列表失败：${String(e)}`, 'error');
+    } finally {
+      setLoadingList(false);
+    }
+  }, [search, workType, localStatus, sortBy, sortDir, onToast, selected?.workCode]);
+
+  useEffect(() => {
+    void refreshList();
+  }, [search, workType, localStatus, sortBy, sortDir, account.loggedIn, account.purchaseCount]);
+
+  // Refresh list when any download completes
+  const completedKeys = useMemo(
+    () =>
+      Object.values(downloads)
+        .filter((d) => d.status === 'completed')
+        .map((d) => d.workCode)
+        .sort()
+        .join(','),
+    [downloads],
+  );
+  useEffect(() => {
+    if (completedKeys) {
+      void refreshList();
+    }
+  }, [completedKeys]);
+
+  const loadPlayTree = useCallback(
+    async (purchase: DlsitePurchasedWork) => {
+      if (!account.loggedIn) {
+        onToast('请先登录 DLsite 账号再读取云端文件', 'info');
+        return;
+      }
+      setLoadingTree(true);
+      try {
+        const tree = await api.dlsiteGetPlayFiles(purchase.workCode);
+        setPlayTree(tree);
+      } catch (e) {
+        onToast(`获取云端文件清单失败：${String(e)}`, 'error');
+        setPlayTree(null);
+      } finally {
+        setLoadingTree(false);
+      }
+    },
+    [account.loggedIn, onToast],
+  );
+
+  const handleOpenDetail = useCallback(
+    (purchase: DlsitePurchasedWork) => {
+      setSelected(purchase);
+      setPlayTree(null);
+      setExpandedPaths({});
+      if (account.loggedIn) {
+        void loadPlayTree(purchase);
+      }
+    },
+    [account.loggedIn, loadPlayTree],
+  );
+
+  // Open a specific cloud work directly when navigated from Library / Search / Home
+  useEffect(() => {
+    if (!focusWorkCode) return;
+    const upper = focusWorkCode.trim().toUpperCase();
+    let cancelled = false;
+    void api
+      .dlsiteListPurchases({
+        search: upper,
+        workType: 'all',
+        localStatus: 'all',
+        limit: 30,
+        offset: 0,
+      })
+      .then((resp) => {
+        if (cancelled) return;
+        const exact = resp.items.find(
+          (item) => item.workCode.toUpperCase() === upper,
+        );
+        if (exact) {
+          handleOpenDetail(exact);
+        } else {
+          onToast(`未在已购列表中找到 ${upper}`, 'info');
+        }
+      })
+      .catch((e) => {
+        if (!cancelled) onToast(`加载云端作品失败：${String(e)}`, 'error');
+      })
+      .finally(() => {
+        if (!cancelled) onConsumeFocusWorkCode?.();
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [focusWorkCode, handleOpenDetail, onConsumeFocusWorkCode, onToast]);
+
+  const handleOpenLogin = async () => {
+    setAuthBusy(true);
+    try {
+      const status = await api.dlsiteOpenLoginWindow();
+      onAccountChange(status);
+      onToast('已打开 DLsite 登录窗口，完成登录后将自动捕获登录态', 'info');
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : String(e), 'error');
+      setShowCookieImport(true);
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleCheckLogin = async () => {
+    setAuthBusy(true);
+    try {
+      const status = await api.dlsiteCheckLoginWindow();
+      onAccountChange(status);
+      onToast('DLsite 登录成功，正在同步已购作品...', 'success');
+      await handleSync();
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : String(e), 'error');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleImportCookie = async () => {
+    if (!cookieInput.trim()) return;
+    setAuthBusy(true);
+    try {
+      const status = await api.dlsiteImportCookieString(cookieInput.trim());
+      onAccountChange(status);
+      setCookieInput('');
+      setShowCookieImport(false);
+      onToast('Cookie 校验成功，正在同步已购作品...', 'success');
+      await handleSync();
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : String(e), 'error');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      const status = await api.dlsiteLogout();
+      onAccountChange(status);
+      setPlayTree(null);
+      onToast('已退出 DLsite 登录（已同步的缓存列表保留供离线查阅）', 'info');
+    } catch (e) {
+      onToast(String(e), 'error');
+    }
+  };
+
+  const handleSync = async () => {
+    setSyncing(true);
+    try {
+      const report = await api.dlsiteSyncPurchases();
+      const nextStatus = await api.dlsiteAccountStatus();
+      onAccountChange(nextStatus);
+      await refreshList();
+      onToast(
+        `同步完成：共 ${report.syncedWorks} 部已购作品，其中 ${report.matchedLocal} 部已在本地媒体库`,
+        'success',
+      );
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : String(e), 'error');
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handlePickDownloadDir = async () => {
+    const picked = await pickDirectoryPath();
+    if (!picked) return;
+    await onSettingsChange({ ...settings, downloadDir: picked });
+    onToast(`默认下载目录已设为：${picked}`, 'success');
+  };
+
+  const handleStartDownload = async (purchase: DlsitePurchasedWork) => {
+    if (!account.loggedIn) {
+      onToast('请先登录 DLsite 账号再下载作品', 'info');
+      return;
+    }
+    let dir = settings.downloadDir.trim();
+    if (!dir && isTauriRuntime()) {
+      const picked = await pickDirectoryPath();
+      if (!picked) return;
+      dir = picked;
+      await onSettingsChange({ ...settings, downloadDir: picked });
+    }
+    try {
+      const task = await api.dlsiteStartDownload(
+        purchase.workCode,
+        dir || undefined,
+      );
+      onDownloadStarted(task);
+      onToast(`已开始下载 ${purchase.workCode}`, 'success');
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : String(e), 'error');
+    }
+  };
+
+  const handleMountSingleSubtitle = async (
+    purchase: DlsitePurchasedWork,
+    track: MediaEntry,
+  ) => {
+    const picked = await pickSubtitlePath();
+    if (!picked) return;
+    try {
+      const mounted = await api.mountSubtitleForTrack(
+        purchase.workCode.toUpperCase(),
+        track.virtualPath,
+        picked,
+      );
+      setPlayTree((prev) =>
+        prev
+          ? {
+              ...prev,
+              files: prev.files.map((f) =>
+                f.virtualPath === track.virtualPath
+                  ? {
+                      ...f,
+                      mountedSubtitlePath: mounted.subtitlePath,
+                      mountedSubtitleName: mounted.subtitleName,
+                    }
+                  : f,
+              ),
+            }
+          : prev,
+      );
+      onToast(`已挂载字幕：${mounted.subtitleName}`, 'success');
+    } catch (e) {
+      onToast(String(e), 'error');
+    }
+  };
+
+  const handleUnmountSingleSubtitle = async (
+    purchase: DlsitePurchasedWork,
+    track: MediaEntry,
+  ) => {
+    try {
+      await api.unmountSubtitleForTrack(
+        purchase.workCode.toUpperCase(),
+        track.virtualPath,
+      );
+      setPlayTree((prev) =>
+        prev
+          ? {
+              ...prev,
+              files: prev.files.map((f) =>
+                f.virtualPath === track.virtualPath
+                  ? {
+                      ...f,
+                      mountedSubtitlePath: null,
+                      mountedSubtitleName: null,
+                    }
+                  : f,
+              ),
+            }
+          : prev,
+      );
+      onToast('已卸载字幕', 'info');
+    } catch (e) {
+      onToast(String(e), 'error');
+    }
+  };
+
+  const handleBatchMountFolder = async (purchase: DlsitePurchasedWork) => {
+    if (!playTree) return;
+    const audios = playTree.files.filter((f) => !f.isDir && f.kind === 'audio');
+    if (audios.length === 0) {
+      onToast('当前云端清单中没有可挂载字幕的音轨', 'info');
+      return;
+    }
+    const folder = await pickSubtitleFolder();
+    if (!folder) return;
+    try {
+      const report = await api.mountSubtitlesFromFolder(
+        purchase.workCode.toUpperCase(),
+        folder,
+        audios.map((a) => ({ virtualPath: a.virtualPath, name: a.name })),
+      );
+      onToast(
+        `发现 ${report.totalSubtitlesFound} 个字幕文件，成功自动匹配 ${report.matched} 条音轨`,
+        report.matched > 0 ? 'success' : 'info',
+      );
+      await loadPlayTree(purchase);
+      await refreshList();
+    } catch (e) {
+      onToast(String(e), 'error');
+    }
+  };
+
+  const handleBatchMountFiles = async (purchase: DlsitePurchasedWork) => {
+    if (!playTree) return;
+    const audios = playTree.files.filter((f) => !f.isDir && f.kind === 'audio');
+    if (audios.length === 0) {
+      onToast('当前云端清单中没有可挂载字幕的音轨', 'info');
+      return;
+    }
+    const picked = await pickSubtitleFiles();
+    if (picked.length === 0) return;
+    try {
+      const report = await api.mountSubtitlesFromFiles(
+        purchase.workCode.toUpperCase(),
+        picked,
+        audios.map((a) => ({ virtualPath: a.virtualPath, name: a.name })),
+      );
+      onToast(
+        `已选 ${report.totalSubtitlesFound} 个字幕文件，成功自动匹配 ${report.matched} 条音轨`,
+        report.matched > 0 ? 'success' : 'info',
+      );
+      await loadPlayTree(purchase);
+      await refreshList();
+    } catch (e) {
+      onToast(String(e), 'error');
+    }
+  };
+
+  const activeDownloadList = useMemo(
+    () => Object.values(downloads),
+    [downloads],
+  );
+
+  // --- Detail View for a Selected Purchased Work ---
+  if (selected) {
+    const files = playTree?.files || [];
+    const treeNodes = buildFileTree(files);
+    const audioFiles = files.filter((f) => !f.isDir && f.kind === 'audio');
+    const imageFiles = files.filter(
+      (f) => !f.isDir && f.kind === 'image' && !f.isScrambled,
+    );
+    const pdfFiles = files.filter((f) => !f.isDir && f.kind === 'pdf');
+    const virtualWork = toVirtualWorkDetail(selected, files);
+    const dlTask = downloads[selected.workCode];
+
+    const dirPaths = files.filter((f) => f.isDir).map((f) => f.virtualPath);
+    const allDirsExpanded =
+      dirPaths.length > 0 && dirPaths.every((p) => Boolean(expandedPaths[p]));
+
+    const isExpanded = (vp: string) => Boolean(expandedPaths[vp]);
+
+    const toggleExpand = (vp: string) => {
+      setExpandedPaths((prev) => ({
+        ...prev,
+        [vp]: !prev[vp],
+      }));
+    };
+
+    const toggleExpandAll = () => {
+      if (allDirsExpanded) {
+        setExpandedPaths({});
+      } else {
+        const next: Record<string, boolean> = {};
+        for (const p of dirPaths) next[p] = true;
+        setExpandedPaths(next);
+      }
+    };
+
+    const handleOpenEntry = async (entry: MediaEntry) => {
+      if (entry.kind === 'audio') {
+        const queue = getSiblingEntriesByKind(files, entry, 'audio');
+        onPlayAudio(virtualWork, entry, queue, 0);
+      } else if (entry.kind === 'image') {
+        if (entry.isScrambled) {
+          onToast(
+            '该图片受 DLsite Play 瓦片加密保护，请在官方 Play 窗口打开或下载原包阅读',
+            'info',
+          );
+          return;
+        }
+        const imgs = getSiblingEntriesByKind(files, entry, 'image').filter(
+          (i) => !i.isScrambled,
+        );
+        const idx = Math.max(
+          0,
+          imgs.findIndex((i) => i.id === entry.id),
+        );
+        onOpenImageReader(virtualWork, imgs, idx);
+      } else if (entry.kind === 'pdf') {
+        onOpenPdfReader(virtualWork, entry);
+      } else if (
+        (entry.kind === 'text' || entry.kind === 'subtitle') &&
+        entry.remoteWorkCode &&
+        entry.remoteOptimizedName
+      ) {
+        try {
+          const preview = await api.dlsiteReadPlayText(
+            entry.remoteWorkCode,
+            entry.remoteOptimizedName,
+            entry.name,
+            entry.remoteRevision,
+          );
+          onOpenTextViewer(preview);
+        } catch (e) {
+          onToast(`读取云端文本失败：${String(e)}`, 'error');
+        }
+      }
+    };
+
+    const renderNode = (node: FileTreeNode, depth: number) => {
+      const entry = node.entry;
+      if (!entry) return null;
+      if (node.isDir) {
+        const open = isExpanded(node.virtualPath);
+        return (
+          <div key={node.virtualPath}>
+            <div
+              className="tree-row"
+              style={{ paddingLeft: `${14 + depth * 20}px` }}
+              onClick={() => toggleExpand(node.virtualPath)}
+              onContextMenu={(e) =>
+                openMenu(e, [
+                  {
+                    id: 'toggle',
+                    label: open ? '折叠文件夹' : '展开文件夹',
+                    icon: open ? <Folder size={13} /> : <FolderOpen size={13} />,
+                    onSelect: () => toggleExpand(node.virtualPath),
+                  },
+                  { type: 'separator', id: 'sep' },
+                  {
+                    id: 'copy',
+                    label: '复制文件夹名',
+                    icon: <Copy size={13} />,
+                    onSelect: () => {
+                      void navigator.clipboard?.writeText(node.name);
+                      onToast('已复制名称', 'success');
+                    },
+                  },
+                ])
+              }
+            >
+              {open ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+              {open ? (
+                <FolderOpen size={16} color="var(--text-secondary)" />
+              ) : (
+                <Folder size={16} color="var(--text-secondary)" />
+              )}
+              <span className="tree-row-name" style={{ fontWeight: 600 }}>
+                {node.name}
+              </span>
+            </div>
+            {open && node.children.map((ch) => renderNode(ch, depth + 1))}
+          </div>
+        );
+      }
+
+      const isPlaying = playingFileId === entry.id;
+      const icon =
+        entry.kind === 'audio' ? (
+          <Music
+            size={15}
+            color={isPlaying ? 'var(--accent)' : 'var(--text-secondary)'}
+          />
+        ) : entry.kind === 'image' ? (
+          <ImageIcon size={15} color="var(--slate-blue)" />
+        ) : entry.kind === 'pdf' ? (
+          <BookOpen size={15} color="var(--accent)" />
+        ) : entry.kind === 'subtitle' ? (
+          <Captions size={15} color="var(--sage)" />
+        ) : (
+          <FileText size={15} color="var(--text-tertiary)" />
+        );
+
+      return (
+        <div
+          key={entry.id}
+          className={`tree-row ${isPlaying ? 'playing' : ''}`}
+          style={{ paddingLeft: `${26 + depth * 20}px` }}
+          onClick={() => void handleOpenEntry(entry)}
+          onContextMenu={(e) => {
+            const menuItems: ContextMenuItem[] = [
+              {
+                id: 'open',
+                label:
+                  entry.kind === 'audio'
+                    ? '云端播放音轨'
+                    : entry.kind === 'image'
+                      ? '阅读图片'
+                      : entry.kind === 'pdf'
+                        ? '阅读 PDF'
+                        : '预览内容',
+                icon:
+                  entry.kind === 'audio' ? (
+                    <Play size={13} />
+                  ) : (
+                    <BookOpen size={13} />
+                  ),
+                onSelect: () => void handleOpenEntry(entry),
+              },
+            ];
+            if (entry.kind === 'audio' && isTauriRuntime()) {
+              menuItems.push({
+                id: 'mount-sub',
+                label: entry.mountedSubtitleName ? '更换外挂字幕' : '挂载外挂字幕',
+                icon: <FileUp size={13} />,
+                onSelect: () => void handleMountSingleSubtitle(selected, entry),
+              });
+              if (entry.mountedSubtitleName) {
+                menuItems.push({
+                  id: 'unmount-sub',
+                  label: '卸载字幕',
+                  danger: true,
+                  onSelect: () =>
+                    void handleUnmountSingleSubtitle(selected, entry),
+                });
+              }
+            }
+            menuItems.push(
+              { type: 'separator', id: 'sep' },
+              {
+                id: 'copy',
+                label: '复制文件名',
+                icon: <Copy size={13} />,
+                onSelect: () => {
+                  void navigator.clipboard?.writeText(entry.name);
+                  onToast('已复制文件名', 'success');
+                },
+              },
+            );
+            openMenu(e, menuItems);
+          }}
+        >
+          {icon}
+          <span className="tree-row-name" title={entry.virtualPath}>
+            {entry.name}
+          </span>
+          <div className="tree-row-meta">
+            {entry.isScrambled && (
+              <span className="mini-tag" title="需在官方 Play 窗口查看或下载原包">
+                已加密图
+              </span>
+            )}
+            {entry.mountedSubtitleName ? (
+              <span className="pill pill-sub" title={entry.mountedSubtitlePath || ''}>
+                已挂: {entry.mountedSubtitleName}
+              </span>
+            ) : entry.matchedSubtitleId ? (
+              <span className="pill pill-sub">云端配字幕</span>
+            ) : null}
+            {entry.audioFormat && <span>{entry.audioFormat}</span>}
+            {entry.durationSec ? <span>{formatDuration(entry.durationSec)}</span> : null}
+            <span>{formatBytes(entry.sizeBytes)}</span>
+          </div>
+          {entry.kind === 'audio' && isTauriRuntime() && (
+            <div className="tree-row-actions">
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleMountSingleSubtitle(selected, entry);
+                }}
+              >
+                <FileUp size={12} />
+                {entry.mountedSubtitleName ? '更换字幕' : '挂载字幕'}
+              </button>
+              {entry.mountedSubtitleName && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void handleUnmountSingleSubtitle(selected, entry);
+                  }}
+                >
+                  卸载
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      );
+    };
+
+    return (
+      <div className="detail-wrap">
+        <div className="detail-topbar">
+          <button
+            type="button"
+            className="btn"
+            onClick={() => setSelected(null)}
+          >
+            <ArrowLeft size={15} />
+            返回已购列表
+          </button>
+
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void api.dlsiteOpenPlayWindow(selected.workCode)}
+            >
+              <ExternalLink size={14} />
+              DLsite Play 窗口
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={() =>
+                void api.openExternalUrl(dlsiteWorkUrl(selected.workCode))
+              }
+            >
+              <ExternalLink size={14} />
+              商品原页
+            </button>
+          </div>
+        </div>
+
+        <section className="detail-hero">
+          <div className="detail-cover-box">
+            <div className="detail-cover-frame">
+              {selected.coverUrl || selected.thumbUrl ? (
+                <img
+                  src={selected.coverUrl || selected.thumbUrl || ''}
+                  alt={selected.title}
+                />
+              ) : (
+                <div className="work-cover-placeholder">
+                  <div className="work-cover-placeholder-code">
+                    {selected.workCode}
+                  </div>
+                </div>
+              )}
+            </div>
+            <div className="detail-quick-stats">
+              <div className="stat-tile">
+                <span className="stat-tile-label">体积</span>
+                <span className="stat-tile-value">
+                  {selected.contentSizeBytes > 0
+                    ? formatBytes(selected.contentSizeBytes)
+                    : '-'}
+                </span>
+              </div>
+              <div className="stat-tile">
+                <span className="stat-tile-label">购买日</span>
+                <span className="stat-tile-value">
+                  {selected.purchasedAt || '-'}
+                </span>
+              </div>
+              <div className="stat-tile">
+                <span className="stat-tile-label">已挂字幕</span>
+                <span className="stat-tile-value">
+                  {selected.mountedSubtitleCount}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="detail-info">
+            <div className="detail-badges">
+              <span className="pill pill-code">{selected.workCode}</span>
+              <span className="pill pill-type">
+                {workTypeLabel(selected.workType)}
+              </span>
+              {selected.localWorkId ? (
+                <span className="pill pill-sub">
+                  <HardDrive size={11} />
+                  本地已有
+                </span>
+              ) : (
+                <span className="pill pill-cloud">
+                  <Cloud size={11} />
+                  仅云端
+                </span>
+              )}
+              <span className="mini-tag">
+                {ageRatingLabel(selected.ageRating)}
+              </span>
+            </div>
+
+            <h1 className="detail-title">{selected.title}</h1>
+
+            <div className="detail-meta-grid">
+              {selected.circleName && (
+                <div className="meta-row">
+                  <span className="meta-label">社团</span>
+                  <div className="meta-values">{selected.circleName}</div>
+                </div>
+              )}
+              {selected.cvs.length > 0 && (
+                <div className="meta-row">
+                  <span className="meta-label">声优 CV</span>
+                  <div className="meta-values">
+                    {selected.cvs.map((cv) => (
+                      <span key={cv} className="clickable-pill cv">
+                        {cv}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {selected.tags.length > 0 && (
+                <div className="meta-row">
+                  <span className="meta-label">标签</span>
+                  <div className="meta-values">
+                    {selected.tags.map((tag) => (
+                      <span key={tag} className="clickable-pill">
+                        {tag}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="detail-controls-bar">
+              {audioFiles.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => onPlayAudio(virtualWork, audioFiles[0], audioFiles, 0)}
+                >
+                  <Play size={15} fill="currentColor" />
+                  云端在线播放 ({audioFiles.length} 轨)
+                </button>
+              )}
+              {pdfFiles.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => onOpenPdfReader(virtualWork, pdfFiles[0])}
+                >
+                  <BookOpen size={15} />
+                  阅读 PDF
+                </button>
+              )}
+              {imageFiles.length > 0 && audioFiles.length === 0 && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => onOpenImageReader(virtualWork, imageFiles, 0)}
+                >
+                  <BookOpen size={15} />
+                  阅读图集 ({imageFiles.length}P)
+                </button>
+              )}
+
+              {selected.localWorkId ? (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => onOpenLocalWork(selected.localWorkId!)}
+                >
+                  <HardDrive size={14} />
+                  跳转本地作品
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={
+                    dlTask?.status === 'downloading' ||
+                    dlTask?.status === 'resolving' ||
+                    dlTask?.status === 'scanning'
+                  }
+                  onClick={() => void handleStartDownload(selected)}
+                >
+                  <Download size={14} />
+                  {dlTask?.status === 'downloading'
+                    ? `下载中 ${dlTask.totalBytes ? Math.round((dlTask.downloadedBytes / dlTask.totalBytes) * 100) + '%' : formatBytes(dlTask.downloadedBytes)}`
+                    : '下载到本地库'}
+                </button>
+              )}
+
+              {isTauriRuntime() && audioFiles.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void handleBatchMountFolder(selected)}
+                  >
+                    <FolderUp size={14} />
+                    挂载字幕文件夹
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void handleBatchMountFiles(selected)}
+                  >
+                    <FileUp size={14} />
+                    批量选字幕
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        </section>
+
+        {/* Cloud Play File Tree */}
+        <div className="tree-panel">
+          <div className="tree-toolbar">
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <Cloud size={15} color="var(--slate-blue)" />
+              <strong style={{ fontSize: '13.5px' }}>
+                DLsite Play 云端文件清单
+              </strong>
+              {playTree?.revision && (
+                <span className="mini-tag">rev {playTree.revision}</span>
+              )}
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              {dirPaths.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={toggleExpandAll}
+                >
+                  {allDirsExpanded ? '全部折叠' : '全部展开'}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={loadingTree}
+                onClick={() => void loadPlayTree(selected)}
+              >
+                <RefreshCw size={13} />
+                刷新清单
+              </button>
+            </div>
+          </div>
+
+          <div className="tree-list">
+            {loadingTree ? (
+              <div className="empty-state" style={{ minHeight: '160px' }}>
+                <p>正在拉取 DLsite Play 文件树与授权令牌...</p>
+              </div>
+            ) : !account.loggedIn ? (
+              <div className="empty-state" style={{ minHeight: '160px' }}>
+                <p>当前未登录，请先返回列表页登录 DLsite 账号后在线播放。</p>
+              </div>
+            ) : playTree && !playTree.playable ? (
+              <div className="empty-state" style={{ minHeight: '160px' }}>
+                <p>{playTree.message || '该作品暂不支持在线直读'}</p>
+                <div style={{ display: 'flex', gap: '8px', marginTop: '8px' }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => void handleStartDownload(selected)}
+                  >
+                    <Download size={13} />
+                    下载到本地库
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void api.dlsiteOpenPlayWindow(selected.workCode)}
+                  >
+                    <ExternalLink size={13} />
+                    在 DLsite Play 窗口打开
+                  </button>
+                </div>
+              </div>
+            ) : treeNodes.length === 0 ? (
+              <div className="empty-state" style={{ minHeight: '160px' }}>
+                <p>云端清单为空。</p>
+              </div>
+            ) : (
+              treeNodes.map((n) => renderNode(n, 0))
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // --- Main Purchased Works Overview ---
+  return (
+    <div className="dlsite-view">
+      {/* Account & Sync Banner */}
+      <section className="dlsite-auth-card">
+        <div className="dlsite-auth-top">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+            <div className={`dlsite-status-badge ${account.loggedIn ? 'on' : ''}`}>
+              <Cloud size={18} />
+            </div>
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <h2 style={{ margin: 0, fontSize: '16px' }}>
+                  {account.loggedIn ? '已连接 DLsite 账号' : '登录 DLsite 账号'}
+                </h2>
+                {account.loggedIn && account.customerId && (
+                  <span className="pill pill-code">ID: {account.customerId}</span>
+                )}
+              </div>
+              <div style={{ fontSize: '12.5px', color: 'var(--text-tertiary)', marginTop: '2px' }}>
+                {account.loggedIn
+                  ? `已同步 ${total} / 全部 ${localCount + cloudOnlyCount} 部已购（本地已有 ${localCount} · 仅云端 ${cloudOnlyCount}）${lastSyncedAt ? ` · 上次同步 ${lastSyncedAt.slice(0, 16).replace('T', ' ')}` : ''}`
+                  : '使用内置 WebView 登录窗口完成验证（支持二步验证 / 人机验证，不保存明文密码）。'}
+              </div>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            {account.loggedIn ? (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={syncing}
+                  onClick={() => void handleSync()}
+                >
+                  <RefreshCw size={14} className={syncing ? 'spin' : ''} />
+                  {syncing ? '同步中...' : '同步已购列表'}
+                </button>
+                {isTauriRuntime() && (
+                  <button
+                    type="button"
+                    className="btn"
+                    title={settings.downloadDir || '选择默认下载目录'}
+                    onClick={() => void handlePickDownloadDir()}
+                  >
+                    <FolderOpen size={14} />
+                    {settings.downloadDir ? '已设下载目录' : '设置下载目录'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => void handleLogout()}
+                >
+                  <LogOut size={14} />
+                  退出登录
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  id="btn-dlsite-login-window"
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={authBusy}
+                  onClick={() => void handleOpenLogin()}
+                >
+                  <LogIn size={15} />
+                  打开 DLsite 登录窗口
+                </button>
+                {account.loginWindowOpen && (
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={authBusy}
+                    onClick={() => void handleCheckLogin()}
+                  >
+                    <CheckCircle2 size={14} />
+                    我已登录，立即检测
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setShowCookieImport((v) => !v)}
+                >
+                  <KeyRound size={14} />
+                  手动粘贴 Cookie
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        {!account.loggedIn && showCookieImport && (
+          <div className="dlsite-cookie-box">
+            <textarea
+              className="textarea-field"
+              style={{ minHeight: '72px', fontFamily: 'var(--font-mono)', fontSize: '12px' }}
+              placeholder="从浏览器开发者工具复制 dlsite.com / play.dlsite.com 的完整 Cookie 请求头粘贴到此处..."
+              value={cookieInput}
+              onChange={(e) => setCookieInput(e.target.value)}
+            />
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setShowCookieImport(false)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={authBusy || !cookieInput.trim()}
+                onClick={() => void handleImportCookie()}
+              >
+                验证并导入
+              </button>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* Active Downloads Panel */}
+      {activeDownloadList.length > 0 && (
+        <section className="dlsite-downloads-card">
+          <div style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--text-secondary)' }}>
+            下载队列 ({activeDownloadList.length})
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+            {activeDownloadList.map((dl) => {
+              const pct =
+                dl.totalBytes && dl.totalBytes > 0
+                  ? Math.min(100, Math.round((dl.downloadedBytes / dl.totalBytes) * 100))
+                  : null;
+              return (
+                <div key={dl.workCode} className="dl-row">
+                  <div className="dl-row-info">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <span className="pill pill-code">{dl.workCode}</span>
+                      <span style={{ fontWeight: 600, fontSize: '13px' }}>
+                        {dl.title}
+                      </span>
+                      <span className="mini-tag">
+                        {downloadStatusText(dl.status)}
+                        {dl.totalParts > 1 ? ` (${dl.partIndex}/${dl.totalParts})` : ''}
+                      </span>
+                    </div>
+                    <div className="dl-progress-track">
+                      <div
+                        className="dl-progress-fill"
+                        style={{
+                          width: `${dl.status === 'completed' ? 100 : pct ?? 15}%`,
+                        }}
+                      />
+                    </div>
+                    <div style={{ fontSize: '11.5px', color: 'var(--text-tertiary)' }}>
+                      {dl.error
+                        ? dl.error
+                        : `${formatBytes(dl.downloadedBytes)}${dl.totalBytes ? ` / ${formatBytes(dl.totalBytes)}` : ''}${dl.speedBps > 0 ? ` · ${formatBytes(dl.speedBps)}/s` : ''}${dl.currentFile ? ` · ${dl.currentFile}` : ''}`}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: '6px' }}>
+                    {dl.status === 'completed' && dl.localWorkId ? (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => onOpenLocalWork(dl.localWorkId!)}
+                      >
+                        打开本地作品
+                      </button>
+                    ) : dl.status === 'downloading' || dl.status === 'resolving' ? (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => void api.dlsiteCancelDownload(dl.workCode)}
+                      >
+                        <Square size={12} />
+                        取消
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* Filter & Sort Sub-Toolbar (uses unified topbar search) */}
+      <div className="dlsite-subtoolbar">
+        <div className="segmented-control" role="tablist" aria-label="本地状态筛选">
+          {(
+            [
+              ['all', `全部 (${localCount + cloudOnlyCount})`],
+              ['local', `本地已有 (${localCount})`],
+              ['cloud_only', `仅云端 (${cloudOnlyCount})`],
+            ] as const
+          ).map(([val, label]) => (
+            <button
+              key={val}
+              type="button"
+              role="tab"
+              aria-selected={localStatus === val}
+              className={`segment-btn ${localStatus === val ? 'active' : ''}`}
+              onClick={() => setLocalStatus(val)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+          <select
+            aria-label="类型筛选"
+            className="select-control"
+            value={workType}
+            onChange={(e) => setWorkType(e.target.value)}
+          >
+            <option value="all">类型：全部</option>
+            <option value="audio">音声 / ASMR</option>
+            <option value="comic">漫画 / CG</option>
+            <option value="game">游戏 / 其他</option>
+          </select>
+          <select
+            aria-label="排序方式"
+            className="select-control"
+            value={sortBy}
+            onChange={(e) =>
+              setSortBy(e.target.value as DlsitePurchaseQuery['sortBy'])
+            }
+          >
+            <option value="purchased_at">购买时间</option>
+            <option value="release_date">发售日期</option>
+            <option value="content_size_bytes">文件大小</option>
+            <option value="work_code">作品号</option>
+            <option value="title">标题</option>
+          </select>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => setSortDir((d) => (d === 'desc' ? 'asc' : 'desc'))}
+          >
+            {sortDir === 'desc' ? '降序' : '升序'}
+          </button>
+        </div>
+      </div>
+
+      {/* Purchased Works Grid */}
+      {loadingList ? (
+        <div className="empty-state">
+          <p>正在加载已购作品...</p>
+        </div>
+      ) : items.length === 0 ? (
+        <div className="empty-state">
+          <h3>{account.loggedIn ? '暂无已购作品缓存' : '登录并同步以浏览 DLsite 已购作品'}</h3>
+          <p>
+            {account.loggedIn
+              ? '点击上方「同步已购列表」从 DLsite Play 拉取你账号下的全部已购作品。'
+              : '连接账号后可浏览已购列表、与本地媒体库自动去重对照，并支持云端直连播放、下载到本地和挂载外挂字幕。'}
+          </p>
+        </div>
+      ) : (
+        <div className="work-grid">
+          {items.map((item) => {
+            const dl = downloads[item.workCode];
+            const isDownloading =
+              dl &&
+              (dl.status === 'queued' ||
+                dl.status === 'resolving' ||
+                dl.status === 'downloading' ||
+                dl.status === 'scanning');
+            return (
+              <article
+                key={item.workCode}
+                className="work-card"
+                onClick={() => handleOpenDetail(item)}
+                onContextMenu={(e) => onPurchaseContextMenu?.(e, item)}
+              >
+                <div className="work-cover-wrap">
+                  {item.coverUrl || item.thumbUrl ? (
+                    <img
+                      src={item.coverUrl || item.thumbUrl || ''}
+                      alt={item.title}
+                      className="work-cover-img"
+                      loading="lazy"
+                    />
+                  ) : (
+                    <div className="work-cover-placeholder">
+                      <div className="work-cover-placeholder-code">
+                        {item.workCode}
+                      </div>
+                    </div>
+                  )}
+                  <CoverBadges
+                    workCode={item.workCode}
+                    ageRating={item.ageRating}
+                    isCloudOnly={!item.localWorkId}
+                    totalDurationSec={item.localDurationSec}
+                    isArchive={item.localIsArchive}
+                  />
+                  <button
+                    type="button"
+                    className="card-quick-action"
+                    title="云端播放 / 查看文件"
+                    aria-label={`打开 ${item.title} 云端文件`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleOpenDetail(item);
+                    }}
+                  >
+                    <Play size={16} fill="currentColor" />
+                  </button>
+                </div>
+                <div className="work-card-body">
+                  <h3 className="work-card-title" title={item.title}>
+                    {item.title}
+                  </h3>
+                  <div className="work-card-meta">
+                    <span>{item.circleName || workTypeLabel(item.workType)}</span>
+                  </div>
+                  <div className="dlsite-card-footer">
+                    <span style={{ fontSize: '11.5px', color: 'var(--text-tertiary)' }}>
+                      {item.purchasedAt || formatBytes(item.contentSizeBytes)}
+                      {item.mountedSubtitleCount > 0
+                        ? ` · ${item.mountedSubtitleCount}字幕`
+                        : ''}
+                    </span>
+                    <div style={{ display: 'flex', gap: '5px' }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        title="云端播放 / 查看文件"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleOpenDetail(item);
+                        }}
+                      >
+                        <Play size={11} />
+                        播放
+                      </button>
+                      {item.localWorkId ? (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenLocalWork(item.localWorkId!);
+                          }}
+                        >
+                          <HardDrive size={11} />
+                          本地
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={Boolean(isDownloading)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleStartDownload(item);
+                          }}
+                        >
+                          <Download size={11} />
+                          {isDownloading ? '下载中' : '下载'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}

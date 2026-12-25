@@ -1,0 +1,71 @@
+[package]
+name = "mirukiku"
+version = "0.1.0"
+description = "MiruKiku (見聴) — DLsite & Local Media Archive Desktop Player"
+authors = ["MiruKiku"]
+edition = "2021"
+default-run = "mirukiku"
+
+[lib]
+name = "mirukiku_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "mirukiku"
+path = "src/main.rs"
+
+[[bin]]
+name = "mirukiku-dev-server"
+path = "src/bin/dev_server.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["http1", "json", "query", "tokio"] }
+tower-http = { version = "0.6", features = ["cors", "fs"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+zip = { version = "2", default-features = false, features = ["deflate", "bzip2", "zstd", "time"] }
+sevenz-rust = { version = "0.6", features = ["compress"] }
+encoding_rs = "0.8"
+chardetng = "0.1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "deflate", "socks", "cookies", "system-proxy"] }
+scraper = "0.22"
+regex = "1"
+walkdir = "2"
+lofty = "0.22"
+mime_guess = "2"
+sha2 = "0.10"
+hex = "0.4"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "6"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rand = "0.8"
+urlencoding = "2"
+natord = "1"
+url = "2"
+futures-util = "0.3"
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
