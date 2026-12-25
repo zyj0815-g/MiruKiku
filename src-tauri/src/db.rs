@@ -107,6 +107,28 @@ pub struct DlsitePurchaseInsert {
     pub tags: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetadataFetchTarget {
+    pub local_work_id: Option<i64>,
+    pub work_code: String,
+    pub title: String,
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", table))?;
+    let exists = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .flatten()
+        .any(|name| name.eq_ignore_ascii_case(column));
+    if !exists {
+        conn.execute(
+            &format!("ALTER TABLE {} ADD COLUMN {} {}", table, column, definition),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 pub struct Database {
     conn: Mutex<Connection>,
 }
@@ -183,6 +205,7 @@ impl Database {
                 launch_target TEXT,
                 metadata_scraped INTEGER NOT NULL DEFAULT 0,
                 metadata_manual INTEGER NOT NULL DEFAULT 0,
+                title_locked INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -280,6 +303,16 @@ impl Database {
                 downloadable INTEGER NOT NULL DEFAULT 1,
                 cvs_json TEXT NOT NULL DEFAULT '[]',
                 tags_json TEXT NOT NULL DEFAULT '[]',
+                metadata_fetched INTEGER NOT NULL DEFAULT 0,
+                custom_title TEXT,
+                original_title TEXT,
+                description TEXT,
+                series_name TEXT,
+                dlsite_rating REAL,
+                dlsite_review_count INTEGER NOT NULL DEFAULT 0,
+                illustrators_json TEXT NOT NULL DEFAULT '[]',
+                scenarios_json TEXT NOT NULL DEFAULT '[]',
+                sample_images_json TEXT NOT NULL DEFAULT '[]',
                 synced_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_dlsite_purchases_date ON dlsite_purchases(purchased_at);
@@ -295,6 +328,45 @@ impl Database {
             );
             CREATE INDEX IF NOT EXISTS idx_mounted_subtitles_work ON mounted_subtitles(work_key);
             "#,
+        )?;
+
+        // Idempotent migrations for existing databases
+        ensure_column(&conn, "works", "title_locked", "INTEGER NOT NULL DEFAULT 0")?;
+
+        ensure_column(
+            &conn,
+            "dlsite_purchases",
+            "metadata_fetched",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(&conn, "dlsite_purchases", "custom_title", "TEXT")?;
+        ensure_column(&conn, "dlsite_purchases", "original_title", "TEXT")?;
+        ensure_column(&conn, "dlsite_purchases", "description", "TEXT")?;
+        ensure_column(&conn, "dlsite_purchases", "series_name", "TEXT")?;
+        ensure_column(&conn, "dlsite_purchases", "dlsite_rating", "REAL")?;
+        ensure_column(
+            &conn,
+            "dlsite_purchases",
+            "dlsite_review_count",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &conn,
+            "dlsite_purchases",
+            "illustrators_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        ensure_column(
+            &conn,
+            "dlsite_purchases",
+            "scenarios_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        ensure_column(
+            &conn,
+            "dlsite_purchases",
+            "sample_images_json",
+            "TEXT NOT NULL DEFAULT '[]'",
         )?;
         Ok(())
     }
@@ -511,7 +583,7 @@ impl Database {
                         root_id = ?1,
                         work_code = ?2,
                         source_type = ?3,
-                        title = ?4,
+                        title = CASE WHEN title_locked != 0 THEN title ELSE ?4 END,
                         work_type = ?5,
                         circle_name = COALESCE(circle_name, ?6),
                         is_archive = ?7,
@@ -658,8 +730,8 @@ impl Database {
         tx.execute(
             "UPDATE works SET
                 source_type = 'dlsite',
-                title = ?1,
-                original_title = COALESCE(?2, original_title),
+                title = CASE WHEN title_locked != 0 THEN title ELSE ?1 END,
+                original_title = COALESCE(NULLIF(original_title, ''), NULLIF(?2, ''), ?1),
                 dlsite_work_type = ?3,
                 work_type = COALESCE(?4, work_type),
                 circle_name = ?5,
@@ -750,10 +822,19 @@ impl Database {
         let tx = conn.transaction()?;
 
         if let Some(v) = &patch.title {
-            tx.execute(
-                "UPDATE works SET title = ?1, metadata_manual = 1, updated_at = ?2 WHERE id = ?3",
-                params![v.trim(), now, work_id],
-            )?;
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                tx.execute(
+                    "UPDATE works SET
+                        original_title = COALESCE(NULLIF(original_title, ''), title),
+                        title = ?1,
+                        title_locked = 1,
+                        metadata_manual = 1,
+                        updated_at = ?2
+                     WHERE id = ?3 AND title != ?1",
+                    params![trimmed, now, work_id],
+                )?;
+            }
         }
         if let Some(v) = &patch.work_code {
             let clean = v.trim().to_uppercase();
@@ -894,6 +975,35 @@ impl Database {
         }
 
         tx.commit()?;
+        Ok(())
+    }
+
+    pub fn update_work_title(&self, work_id: i64, title: Option<&str>) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let changed = match title.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(trimmed) => conn.execute(
+                "UPDATE works SET
+                    original_title = COALESCE(NULLIF(original_title, ''), title),
+                    title = ?1,
+                    title_locked = 1,
+                    metadata_manual = 1,
+                    updated_at = ?2
+                 WHERE id = ?3",
+                params![trimmed, now, work_id],
+            )?,
+            None => conn.execute(
+                "UPDATE works SET
+                    title = COALESCE(NULLIF(original_title, ''), title),
+                    title_locked = 0,
+                    updated_at = ?1
+                 WHERE id = ?2",
+                params![now, work_id],
+            )?,
+        };
+        if changed == 0 {
+            return Err(anyhow!("Work {} not found", work_id));
+        }
         Ok(())
     }
 
@@ -1162,7 +1272,8 @@ impl Database {
                     game_exe_count, total_duration_sec, total_size_bytes, dlsite_rating,
                     dlsite_review_count, user_rating, progress_status, play_count,
                     last_played_at, last_track_vpath, last_position_sec, metadata_scraped,
-                    created_at, updated_at, description, notes, launch_target, sample_images_json
+                    created_at, updated_at, description, notes, launch_target, sample_images_json,
+                    title_locked
                  FROM works WHERE id = ?1",
                 params![work_id],
                 |row| {
@@ -1214,6 +1325,7 @@ impl Database {
                             last_track_id: None,
                             last_position_sec: row.get(31)?,
                             metadata_scraped: row.get::<_, i64>(32)? != 0,
+                            title_locked: row.get::<_, i64>(39)? != 0,
                             created_at: row.get(33)?,
                             updated_at,
                             cvs: Vec::new(),
@@ -1478,6 +1590,116 @@ impl Database {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn list_unfetched_metadata_targets(&self) -> Result<Vec<MetadataFetchTarget>> {
+        let conn = self.conn.lock().unwrap();
+        let mut targets = Vec::new();
+        let mut local_codes = HashSet::new();
+
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, work_code, title FROM works
+                 WHERE work_code IS NOT NULL AND TRIM(work_code) != ''
+                 ORDER BY id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            for (_, code, _) in &rows {
+                local_codes.insert(code.trim().to_uppercase());
+            }
+            drop(rows);
+        }
+
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, work_code, title FROM works
+                 WHERE work_code IS NOT NULL AND TRIM(work_code) != '' AND metadata_scraped = 0
+                 ORDER BY id ASC",
+            )?;
+            for row in stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
+                .flatten()
+            {
+                let upper = row.1.trim().to_uppercase();
+                targets.push(MetadataFetchTarget {
+                    local_work_id: Some(row.0),
+                    work_code: upper,
+                    title: row.2,
+                });
+            }
+        }
+
+        let mut seen_cloud = HashSet::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT work_code, COALESCE(NULLIF(custom_title, ''), title)
+                 FROM dlsite_purchases
+                 WHERE metadata_fetched = 0
+                 ORDER BY COALESCE(purchased_at, '') DESC, work_code ASC",
+            )?;
+            for row in stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .flatten()
+            {
+                let upper = row.0.trim().to_uppercase();
+                if upper.is_empty() || local_codes.contains(&upper) || !seen_cloud.insert(upper.clone()) {
+                    continue;
+                }
+                targets.push(MetadataFetchTarget {
+                    local_work_id: None,
+                    work_code: upper,
+                    title: row.1,
+                });
+            }
+        }
+
+        Ok(targets)
+    }
+
+    pub fn get_metadata_fetch_counts(&self) -> Result<(usize, usize)> {
+        let conn = self.conn.lock().unwrap();
+        let (local_total, local_unfetched): (i64, i64) = conn.query_row(
+            "SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN metadata_scraped = 0 THEN 1 ELSE 0 END), 0)
+             FROM works
+             WHERE work_code IS NOT NULL AND TRIM(work_code) != ''",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+
+        let (cloud_total, cloud_unfetched): (i64, i64) = conn.query_row(
+            "SELECT
+                COUNT(DISTINCT UPPER(TRIM(p.work_code))),
+                COUNT(DISTINCT CASE WHEN p.metadata_fetched = 0 THEN UPPER(TRIM(p.work_code)) END)
+             FROM dlsite_purchases p
+             WHERE TRIM(p.work_code) != ''
+               AND NOT EXISTS (
+                   SELECT 1 FROM works w
+                   WHERE UPPER(TRIM(COALESCE(w.work_code, ''))) = UPPER(TRIM(p.work_code))
+               )",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+
+        Ok((
+            (local_unfetched + cloud_unfetched).max(0) as usize,
+            (local_total + cloud_total).max(0) as usize,
+        ))
     }
 
     pub fn get_file_record(&self, file_id: i64) -> Result<FileStreamRecord> {
@@ -1777,13 +1999,30 @@ impl Database {
                 |r| r.get(0),
             )
             .optional()?;
+        let glass_mode_row: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'glass_mode'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let normalize_glass = |raw: &str| -> String {
+            match raw.trim() {
+                "enhanced" => "enhanced".to_string(),
+                "off" => "off".to_string(),
+                _ => "standard".to_string(),
+            }
+        };
         match val {
             Some(json) => {
                 let raw_val: serde_json::Value =
                     serde_json::from_str(&json).unwrap_or(serde_json::Value::Null);
-                let has_proxy_mode = raw_val
-                    .as_object()
-                    .is_some_and(|m| m.contains_key("proxyMode"));
+                let obj = raw_val.as_object();
+                let has_proxy_mode = obj.is_some_and(|m| m.contains_key("proxyMode"));
+                let has_auto_scrape = obj
+                    .is_some_and(|m| m.contains_key("autoScrapeOnScan") || m.contains_key("auto_scrape_on_scan"));
+                let has_glass_mode = obj
+                    .is_some_and(|m| m.contains_key("glassMode") || m.contains_key("glass_mode"));
                 let mut settings: AppSettings =
                     serde_json::from_value(raw_val).unwrap_or_default();
                 if !has_proxy_mode && !settings.proxy_url.trim().is_empty() {
@@ -1791,20 +2030,50 @@ impl Database {
                 } else if settings.proxy_mode.trim().is_empty() {
                     settings.proxy_mode = "system".to_string();
                 }
+                if !has_auto_scrape {
+                    settings.auto_scrape_on_scan = true;
+                }
+                if let Some(gm) = glass_mode_row.as_deref() {
+                    settings.glass_mode = normalize_glass(gm);
+                } else if has_glass_mode {
+                    settings.glass_mode = normalize_glass(&settings.glass_mode);
+                } else {
+                    settings.glass_mode = "standard".to_string();
+                }
                 Ok(settings)
             }
-            None => Ok(AppSettings::default()),
+            None => {
+                let mut settings = AppSettings::default();
+                if let Some(gm) = glass_mode_row.as_deref() {
+                    settings.glass_mode = normalize_glass(gm);
+                }
+                Ok(settings)
+            }
         }
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
-        let json = serde_json::to_string(settings)?;
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let glass_mode = match settings.glass_mode.trim() {
+            "enhanced" => "enhanced".to_string(),
+            "off" => "off".to_string(),
+            _ => "standard".to_string(),
+        };
+        let mut normalized = settings.clone();
+        normalized.glass_mode = glass_mode.clone();
+        let json = serde_json::to_string(&normalized)?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO settings (key, value) VALUES ('app_settings', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![json],
         )?;
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES ('glass_mode', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![glass_mode],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1851,7 +2120,6 @@ impl Database {
         let now = Utc::now().to_rfc3339();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        tx.execute("DELETE FROM dlsite_purchases", [])?;
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO dlsite_purchases (
@@ -1863,21 +2131,46 @@ impl Database {
                     ?7, ?8, ?9, ?10, ?11, ?12,
                     ?13, ?14, ?15, ?16, ?17
                 ) ON CONFLICT(work_code) DO UPDATE SET
-                    title = excluded.title,
+                    title = CASE
+                        WHEN dlsite_purchases.metadata_fetched != 0 THEN dlsite_purchases.title
+                        ELSE excluded.title
+                    END,
                     work_type = excluded.work_type,
-                    dlsite_work_type = excluded.dlsite_work_type,
-                    circle_name = excluded.circle_name,
-                    circle_id = excluded.circle_id,
-                    age_rating = excluded.age_rating,
-                    cover_url = excluded.cover_url,
-                    thumb_url = excluded.thumb_url,
-                    purchased_at = excluded.purchased_at,
-                    release_date = excluded.release_date,
+                    dlsite_work_type = COALESCE(excluded.dlsite_work_type, dlsite_purchases.dlsite_work_type),
+                    circle_name = CASE
+                        WHEN dlsite_purchases.metadata_fetched != 0
+                            THEN COALESCE(NULLIF(dlsite_purchases.circle_name, ''), excluded.circle_name)
+                        ELSE excluded.circle_name
+                    END,
+                    circle_id = CASE
+                        WHEN dlsite_purchases.metadata_fetched != 0
+                            THEN COALESCE(dlsite_purchases.circle_id, excluded.circle_id)
+                        ELSE excluded.circle_id
+                    END,
+                    age_rating = CASE
+                        WHEN dlsite_purchases.metadata_fetched != 0 AND dlsite_purchases.age_rating != 'unknown'
+                            THEN dlsite_purchases.age_rating
+                        ELSE excluded.age_rating
+                    END,
+                    cover_url = COALESCE(excluded.cover_url, dlsite_purchases.cover_url),
+                    thumb_url = COALESCE(excluded.thumb_url, dlsite_purchases.thumb_url),
+                    purchased_at = COALESCE(excluded.purchased_at, dlsite_purchases.purchased_at),
+                    release_date = CASE
+                        WHEN dlsite_purchases.metadata_fetched != 0
+                            THEN COALESCE(dlsite_purchases.release_date, excluded.release_date)
+                        ELSE excluded.release_date
+                    END,
                     updated_at = excluded.updated_at,
                     content_size_bytes = excluded.content_size_bytes,
                     downloadable = excluded.downloadable,
-                    cvs_json = excluded.cvs_json,
-                    tags_json = excluded.tags_json,
+                    cvs_json = CASE
+                        WHEN dlsite_purchases.metadata_fetched != 0 THEN dlsite_purchases.cvs_json
+                        ELSE excluded.cvs_json
+                    END,
+                    tags_json = CASE
+                        WHEN dlsite_purchases.metadata_fetched != 0 THEN dlsite_purchases.tags_json
+                        ELSE excluded.tags_json
+                    END,
                     synced_at = excluded.synced_at",
             )?;
             for item in items {
@@ -1906,6 +2199,92 @@ impl Database {
         }
         tx.commit()?;
         Ok(items.len())
+    }
+
+    pub fn update_dlsite_purchase_title(
+        &self,
+        work_code: &str,
+        custom_title: Option<&str>,
+    ) -> Result<DlsitePurchasedWork> {
+        let upper = work_code.trim().to_uppercase();
+        {
+            let conn = self.conn.lock().unwrap();
+            let changed = match custom_title.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(trimmed) => conn.execute(
+                    "UPDATE dlsite_purchases SET
+                        original_title = COALESCE(NULLIF(original_title, ''), title),
+                        custom_title = ?1
+                     WHERE UPPER(work_code) = ?2",
+                    params![trimmed, upper],
+                )?,
+                None => conn.execute(
+                    "UPDATE dlsite_purchases SET custom_title = NULL WHERE UPPER(work_code) = ?1",
+                    params![upper],
+                )?,
+            };
+            if changed == 0 {
+                return Err(anyhow!("DLsite purchase {} not found", upper));
+            }
+        }
+        self.get_dlsite_purchase(&upper)?
+            .ok_or_else(|| anyhow!("DLsite purchase {} not found", upper))
+    }
+
+    pub fn apply_scraped_purchase_metadata(
+        &self,
+        work_code: &str,
+        meta: &ScrapedMetadataUpdate,
+    ) -> Result<bool> {
+        let upper = work_code.trim().to_uppercase();
+        let cvs_json = serde_json::to_string(&meta.cvs)?;
+        let tags_json = serde_json::to_string(&meta.tags)?;
+        let illustrators_json = serde_json::to_string(&meta.illustrators)?;
+        let scenarios_json = serde_json::to_string(&meta.scenarios)?;
+        let sample_images_json = serde_json::to_string(&meta.sample_images)?;
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE dlsite_purchases SET
+                original_title = COALESCE(NULLIF(original_title, ''), NULLIF(title, ''), NULLIF(?2, '')),
+                title = ?1,
+                dlsite_work_type = COALESCE(?3, dlsite_work_type),
+                work_type = COALESCE(?4, work_type),
+                circle_name = COALESCE(?5, circle_name),
+                circle_id = COALESCE(?6, circle_id),
+                series_name = ?7,
+                age_rating = CASE WHEN ?8 != 'unknown' THEN ?8 ELSE age_rating END,
+                release_date = COALESCE(?9, release_date),
+                description = ?10,
+                dlsite_rating = ?11,
+                dlsite_review_count = ?12,
+                cvs_json = ?13,
+                tags_json = ?14,
+                illustrators_json = ?15,
+                scenarios_json = ?16,
+                sample_images_json = ?17,
+                metadata_fetched = 1
+             WHERE UPPER(work_code) = ?18",
+            params![
+                meta.title,
+                meta.original_title,
+                meta.dlsite_work_type,
+                meta.work_type_override,
+                meta.circle_name,
+                meta.circle_id,
+                meta.series_name,
+                meta.age_rating,
+                meta.release_date,
+                meta.description,
+                meta.dlsite_rating,
+                meta.dlsite_review_count,
+                cvs_json,
+                tags_json,
+                illustrators_json,
+                scenarios_json,
+                sample_images_json,
+                upper
+            ],
+        )?;
+        Ok(changed > 0)
     }
 
     pub fn count_dlsite_purchases_and_last_sync(&self) -> Result<(i64, Option<String>)> {
@@ -1937,7 +2316,7 @@ impl Database {
         let item = conn
             .query_row(
                 "SELECT
-                    p.work_code, p.title, p.work_type, p.dlsite_work_type,
+                    p.work_code, COALESCE(NULLIF(p.custom_title, ''), p.title), p.work_type, p.dlsite_work_type,
                     p.circle_name, p.circle_id, p.age_rating, p.cover_url, p.thumb_url,
                     p.purchased_at, p.release_date, p.updated_at, p.content_size_bytes,
                     p.downloadable, p.cvs_json, p.tags_json,
@@ -1945,16 +2324,34 @@ impl Database {
                     (SELECT w.source_path FROM works w WHERE UPPER(COALESCE(w.work_code, '')) = UPPER(p.work_code) ORDER BY w.id ASC LIMIT 1) AS local_source_path,
                     (SELECT COUNT(*) FROM mounted_subtitles m WHERE UPPER(m.work_key) = UPPER(p.work_code)) AS mounted_cnt,
                     COALESCE((SELECT w.total_duration_sec FROM works w WHERE UPPER(COALESCE(w.work_code, '')) = UPPER(p.work_code) ORDER BY w.id ASC LIMIT 1), 0) AS local_duration_sec,
-                    COALESCE((SELECT w.is_archive FROM works w WHERE UPPER(COALESCE(w.work_code, '')) = UPPER(p.work_code) ORDER BY w.id ASC LIMIT 1), 0) AS local_is_archive
+                    COALESCE((SELECT w.is_archive FROM works w WHERE UPPER(COALESCE(w.work_code, '')) = UPPER(p.work_code) ORDER BY w.id ASC LIMIT 1), 0) AS local_is_archive,
+                    p.original_title,
+                    (p.custom_title IS NOT NULL AND TRIM(p.custom_title) != '') AS title_locked,
+                    p.metadata_fetched,
+                    p.description,
+                    p.dlsite_rating,
+                    p.dlsite_review_count,
+                    p.illustrators_json,
+                    p.scenarios_json
                  FROM dlsite_purchases p
                  WHERE UPPER(p.work_code) = ?1",
                 params![upper],
                 |row| {
                     let cvs_json: String = row.get(14)?;
                     let tags_json: String = row.get(15)?;
+                    let illustrators_json: String = row.get(27)?;
+                    let scenarios_json: String = row.get(28)?;
                     Ok(DlsitePurchasedWork {
                         work_code: row.get(0)?,
                         title: row.get(1)?,
+                        original_title: row.get(21)?,
+                        title_locked: row.get::<_, i64>(22)? != 0,
+                        metadata_fetched: row.get::<_, i64>(23)? != 0,
+                        description: row.get(24)?,
+                        dlsite_rating: row.get(25)?,
+                        dlsite_review_count: row.get(26)?,
+                        illustrators: serde_json::from_str(&illustrators_json).unwrap_or_default(),
+                        scenarios: serde_json::from_str(&scenarios_json).unwrap_or_default(),
                         work_type: row.get(2)?,
                         dlsite_work_type: row.get(3)?,
                         circle_name: row.get(4)?,
@@ -2008,10 +2405,10 @@ impl Database {
             if !trimmed.is_empty() {
                 let pattern = format!("%{}%", trimmed);
                 conditions.push(
-                    "(p.work_code LIKE ? OR p.title LIKE ? OR COALESCE(p.circle_name, '') LIKE ? OR p.cvs_json LIKE ? OR p.tags_json LIKE ?)"
+                    "(p.work_code LIKE ? OR COALESCE(NULLIF(p.custom_title, ''), p.title) LIKE ? OR p.title LIKE ? OR COALESCE(p.original_title, '') LIKE ? OR COALESCE(p.circle_name, '') LIKE ? OR p.cvs_json LIKE ? OR p.tags_json LIKE ?)"
                         .to_string(),
                 );
-                for _ in 0..5 {
+                for _ in 0..7 {
                     args.push(Box::new(pattern.clone()));
                 }
             }
@@ -2065,7 +2462,10 @@ impl Database {
             Some("release_date") => {
                 format!("ORDER BY COALESCE(p.release_date, '') {}, p.work_code DESC", sort_dir)
             }
-            Some("title") => format!("ORDER BY p.title COLLATE NOCASE {}", sort_dir),
+            Some("title") => format!(
+                "ORDER BY COALESCE(NULLIF(p.custom_title, ''), p.title) COLLATE NOCASE {}",
+                sort_dir
+            ),
             Some("work_code") => format!("ORDER BY p.work_code {}", sort_dir),
             Some("content_size_bytes") => {
                 format!("ORDER BY p.content_size_bytes {}, p.work_code DESC", sort_dir)
@@ -2080,7 +2480,7 @@ impl Database {
         let offset = query.offset.unwrap_or(0).max(0);
         let sql = format!(
             "SELECT
-                p.work_code, p.title, p.work_type, p.dlsite_work_type,
+                p.work_code, COALESCE(NULLIF(p.custom_title, ''), p.title), p.work_type, p.dlsite_work_type,
                 p.circle_name, p.circle_id, p.age_rating, p.cover_url, p.thumb_url,
                 p.purchased_at, p.release_date, p.updated_at, p.content_size_bytes,
                 p.downloadable, p.cvs_json, p.tags_json,
@@ -2088,7 +2488,15 @@ impl Database {
                 (SELECT w.source_path FROM works w WHERE UPPER(COALESCE(w.work_code, '')) = UPPER(p.work_code) ORDER BY w.id ASC LIMIT 1) AS local_source_path,
                 (SELECT COUNT(*) FROM mounted_subtitles m WHERE UPPER(m.work_key) = UPPER(p.work_code)) AS mounted_cnt,
                 COALESCE((SELECT w.total_duration_sec FROM works w WHERE UPPER(COALESCE(w.work_code, '')) = UPPER(p.work_code) ORDER BY w.id ASC LIMIT 1), 0) AS local_duration_sec,
-                COALESCE((SELECT w.is_archive FROM works w WHERE UPPER(COALESCE(w.work_code, '')) = UPPER(p.work_code) ORDER BY w.id ASC LIMIT 1), 0) AS local_is_archive
+                COALESCE((SELECT w.is_archive FROM works w WHERE UPPER(COALESCE(w.work_code, '')) = UPPER(p.work_code) ORDER BY w.id ASC LIMIT 1), 0) AS local_is_archive,
+                p.original_title,
+                (p.custom_title IS NOT NULL AND TRIM(p.custom_title) != '') AS title_locked,
+                p.metadata_fetched,
+                p.description,
+                p.dlsite_rating,
+                p.dlsite_review_count,
+                p.illustrators_json,
+                p.scenarios_json
              FROM dlsite_purchases p {} {} LIMIT ? OFFSET ?",
             where_clause, order_clause
         );
@@ -2104,9 +2512,19 @@ impl Database {
                 |row| {
                     let cvs_json: String = row.get(14)?;
                     let tags_json: String = row.get(15)?;
+                    let illustrators_json: String = row.get(27)?;
+                    let scenarios_json: String = row.get(28)?;
                     Ok(DlsitePurchasedWork {
                         work_code: row.get(0)?,
                         title: row.get(1)?,
+                        original_title: row.get(21)?,
+                        title_locked: row.get::<_, i64>(22)? != 0,
+                        metadata_fetched: row.get::<_, i64>(23)? != 0,
+                        description: row.get(24)?,
+                        dlsite_rating: row.get(25)?,
+                        dlsite_review_count: row.get(26)?,
+                        illustrators: serde_json::from_str(&illustrators_json).unwrap_or_default(),
+                        scenarios: serde_json::from_str(&scenarios_json).unwrap_or_default(),
                         work_type: row.get(2)?,
                         dlsite_work_type: row.get(3)?,
                         circle_name: row.get(4)?,
@@ -2208,10 +2626,14 @@ impl Database {
             rowid: i64,
             work_code: String,
             title: String,
+            original_title: Option<String>,
+            title_locked: bool,
+            metadata_fetched: bool,
             work_type: String,
             dlsite_work_type: Option<String>,
             circle_name: Option<String>,
             circle_id: Option<String>,
+            series_name: Option<String>,
             age_rating: String,
             cover_url: Option<String>,
             thumb_url: Option<String>,
@@ -2219,6 +2641,8 @@ impl Database {
             release_date: Option<String>,
             updated_at: Option<String>,
             content_size_bytes: i64,
+            dlsite_rating: Option<f64>,
+            dlsite_review_count: i64,
             cvs: Vec<String>,
             tags: Vec<String>,
             synced_at: String,
@@ -2227,11 +2651,17 @@ impl Database {
 
         let mut p_stmt = conn.prepare(
             "SELECT
-                p.rowid, p.work_code, p.title, p.work_type, p.dlsite_work_type,
+                p.rowid, p.work_code, COALESCE(NULLIF(p.custom_title, ''), p.title), p.work_type, p.dlsite_work_type,
                 p.circle_name, p.circle_id, p.age_rating, p.cover_url, p.thumb_url,
                 p.purchased_at, p.release_date, p.updated_at, p.content_size_bytes,
                 p.cvs_json, p.tags_json, p.synced_at,
-                (SELECT COUNT(*) FROM mounted_subtitles m WHERE UPPER(m.work_key) = UPPER(p.work_code)) AS mounted_cnt
+                (SELECT COUNT(*) FROM mounted_subtitles m WHERE UPPER(m.work_key) = UPPER(p.work_code)) AS mounted_cnt,
+                p.original_title,
+                (p.custom_title IS NOT NULL AND TRIM(p.custom_title) != '') AS title_locked,
+                p.metadata_fetched,
+                p.series_name,
+                p.dlsite_rating,
+                p.dlsite_review_count
              FROM dlsite_purchases p",
         )?;
         let purchase_rows: Vec<PurchaseRow> = p_stmt
@@ -2242,10 +2672,14 @@ impl Database {
                     rowid: row.get(0)?,
                     work_code: row.get(1)?,
                     title: row.get(2)?,
+                    original_title: row.get(18)?,
+                    title_locked: row.get::<_, i64>(19)? != 0,
+                    metadata_fetched: row.get::<_, i64>(20)? != 0,
                     work_type: row.get(3)?,
                     dlsite_work_type: row.get(4)?,
                     circle_name: row.get(5)?,
                     circle_id: row.get(6)?,
+                    series_name: row.get(21)?,
                     age_rating: row.get(7)?,
                     cover_url: row.get(8)?,
                     thumb_url: row.get(9)?,
@@ -2253,6 +2687,8 @@ impl Database {
                     release_date: row.get(11)?,
                     updated_at: row.get(12)?,
                     content_size_bytes: row.get(13)?,
+                    dlsite_rating: row.get(22)?,
+                    dlsite_review_count: row.get(23)?,
                     cvs: serde_json::from_str(&cvs_json).unwrap_or_default(),
                     tags: serde_json::from_str(&tags_json).unwrap_or_default(),
                     synced_at: row.get(16)?,
@@ -2277,7 +2713,7 @@ impl Database {
                 w.game_exe_count, w.total_duration_sec, w.total_size_bytes, w.dlsite_rating,
                 w.dlsite_review_count, w.user_rating, w.progress_status, w.play_count,
                 w.last_played_at, w.last_track_vpath, w.last_position_sec, w.metadata_scraped,
-                w.created_at, w.updated_at
+                w.created_at, w.updated_at, w.title_locked
              FROM works w",
         )?;
         let raw_locals: Vec<(WorkSummary, Option<String>)> = w_stmt
@@ -2330,6 +2766,7 @@ impl Database {
                         last_track_id: None,
                         last_position_sec: row.get(31)?,
                         metadata_scraped: row.get::<_, i64>(32)? != 0,
+                        title_locked: row.get::<_, i64>(35)? != 0,
                         created_at: row.get(33)?,
                         updated_at,
                         cvs: Vec::new(),
@@ -2378,6 +2815,15 @@ impl Database {
                         if w.cover_url.is_none() {
                             w.cover_url = p.cover_url.clone().or_else(|| p.thumb_url.clone());
                         }
+                        if w.dlsite_rating.is_none() && p.dlsite_rating.is_some() {
+                            w.dlsite_rating = p.dlsite_rating;
+                            if w.dlsite_review_count == 0 {
+                                w.dlsite_review_count = p.dlsite_review_count;
+                            }
+                        }
+                        if w.series_name.is_none() && p.series_name.is_some() {
+                            w.series_name = p.series_name.clone();
+                        }
                     }
                 }
             }
@@ -2411,12 +2857,12 @@ impl Database {
                 work_code: Some(upper.clone()),
                 source_type: "dlsite".to_string(),
                 title: p.title.clone(),
-                original_title: None,
+                original_title: p.original_title.clone(),
                 work_type: p.work_type.clone(),
                 dlsite_work_type: p.dlsite_work_type.clone(),
                 circle_name: p.circle_name.clone(),
                 circle_id: p.circle_id.clone(),
-                series_name: None,
+                series_name: p.series_name.clone(),
                 age_rating: p.age_rating.clone(),
                 release_date: p.release_date.clone(),
                 cover_url: p.cover_url.clone().or_else(|| p.thumb_url.clone()),
@@ -2430,15 +2876,16 @@ impl Database {
                 game_exe_count: 0,
                 total_duration_sec: 0.0,
                 total_size_bytes: p.content_size_bytes,
-                dlsite_rating: None,
-                dlsite_review_count: 0,
+                dlsite_rating: p.dlsite_rating,
+                dlsite_review_count: p.dlsite_review_count,
                 user_rating: 0,
                 progress_status: "unplayed".to_string(),
                 play_count: 0,
                 last_played_at: None,
                 last_track_id: None,
                 last_position_sec: 0.0,
-                metadata_scraped: true,
+                metadata_scraped: p.metadata_fetched,
+                title_locked: p.title_locked,
                 created_at,
                 updated_at,
                 cvs: p.cvs.clone(),
@@ -2673,5 +3120,462 @@ mod tests {
         let dl_local = dl_list.items.iter().find(|p| p.work_code == "RJ01112233").unwrap();
         assert!((dl_local.local_duration_sec - 600.0).abs() < 0.01);
         assert!(!dl_local.local_is_archive);
+    }
+
+    fn sample_meta(title: &str, tags: Vec<&str>) -> ScrapedMetadataUpdate {
+        ScrapedMetadataUpdate {
+            title: title.into(),
+            original_title: None,
+            dlsite_work_type: Some("SOU".into()),
+            work_type_override: Some("audio".into()),
+            circle_name: Some("获取社团".into()),
+            circle_id: Some("RG100".into()),
+            series_name: Some("测试系列".into()),
+            age_rating: "r18".into(),
+            release_date: Some("2026-05-01".into()),
+            description: Some("作品详细简介".into()),
+            cover_path: None,
+            sample_images: vec!["https://img.example/s1.jpg".into()],
+            dlsite_rating: Some(4.85),
+            dlsite_review_count: 120,
+            cvs: vec!["声优X".into()],
+            tags: tags.into_iter().map(String::from).collect(),
+            illustrators: vec!["画师A".into()],
+            scenarios: vec!["剧本B".into()],
+        }
+    }
+
+    #[test]
+    fn title_lock_protects_local_and_cloud_titles_and_restores() {
+        let tmp = tempdir().unwrap();
+        let db = Database::open(&tmp.path().join("lock.db")).unwrap();
+        let root = db
+            .add_library_root(&tmp.path().to_string_lossy(), Some("lib".into()))
+            .unwrap();
+
+        let (work_id, _) = db
+            .upsert_scanned_work(&ScannedWorkInsert {
+                root_id: root.id,
+                work_code: Some("RJ100001".into()),
+                source_type: "dlsite".into(),
+                title: "原始本地标题".into(),
+                work_type: "audio".into(),
+                source_path: tmp.path().join("RJ100001").to_string_lossy().to_string(),
+                is_archive: false,
+                archive_format: None,
+                cover_path: None,
+                has_subtitles: false,
+                audio_count: 1,
+                image_count: 0,
+                pdf_count: 0,
+                game_exe_count: 0,
+                total_duration_sec: 120.0,
+                total_size_bytes: 100,
+                default_launch_target: None,
+                inferred_circle: None,
+                files: vec![],
+                subtitle_matches: HashMap::new(),
+            })
+            .unwrap();
+
+        // Unchanged patch.title (e.g. saving workCode/notes from full form) must NOT lock title
+        db.update_work_metadata(
+            work_id,
+            &WorkMetadataPatch {
+                title: Some("原始本地标题".into()),
+                work_code: Some("RJ100001".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let d0 = db.get_work_detail(work_id, "", "tok").unwrap();
+        assert_eq!(d0.summary.title, "原始本地标题");
+        assert!(!d0.summary.title_locked);
+
+        // Manual edit via update_work_metadata locks title & preserves original_title
+        db.update_work_metadata(
+            work_id,
+            &WorkMetadataPatch {
+                title: Some("我的自定义标题".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let d1 = db.get_work_detail(work_id, "", "tok").unwrap();
+        assert_eq!(d1.summary.title, "我的自定义标题");
+        assert_eq!(d1.summary.original_title.as_deref(), Some("原始本地标题"));
+        assert!(d1.summary.title_locked);
+
+        // Scraping updates tags/description/rating etc., but MUST NOT overwrite locked title
+        db.apply_scraped_metadata(work_id, &sample_meta("DLsite官方标题", vec!["标签1", "标签2"]))
+            .unwrap();
+        let d2 = db.get_work_detail(work_id, "", "tok").unwrap();
+        assert_eq!(d2.summary.title, "我的自定义标题");
+        assert_eq!(d2.summary.original_title.as_deref(), Some("原始本地标题"));
+        assert!(d2.summary.title_locked);
+        assert!(d2.summary.metadata_scraped);
+        assert_eq!(d2.summary.tags, vec!["标签1", "标签2"]);
+        assert_eq!(d2.description.as_deref(), Some("作品详细简介"));
+
+        // Rescanning must also NOT overwrite locked title
+        db.upsert_scanned_work(&ScannedWorkInsert {
+            root_id: root.id,
+            work_code: Some("RJ100001".into()),
+            source_type: "dlsite".into(),
+            title: "新扫描标题".into(),
+            work_type: "audio".into(),
+            source_path: tmp.path().join("RJ100001").to_string_lossy().to_string(),
+            is_archive: false,
+            archive_format: None,
+            cover_path: None,
+            has_subtitles: false,
+            audio_count: 1,
+            image_count: 0,
+            pdf_count: 0,
+            game_exe_count: 0,
+            total_duration_sec: 120.0,
+            total_size_bytes: 100,
+            default_launch_target: None,
+            inferred_circle: None,
+            files: vec![],
+            subtitle_matches: HashMap::new(),
+        })
+        .unwrap();
+        assert_eq!(
+            db.get_work_detail(work_id, "", "tok").unwrap().summary.title,
+            "我的自定义标题"
+        );
+
+        // Restoring title unlocks and reverts to original_title
+        db.update_work_title(work_id, None).unwrap();
+        let d3 = db.get_work_detail(work_id, "", "tok").unwrap();
+        assert_eq!(d3.summary.title, "原始本地标题");
+        assert!(!d3.summary.title_locked);
+
+        // Now scraping updates title normally when unlocked
+        db.apply_scraped_metadata(work_id, &sample_meta("DLsite官方标题", vec!["标签3"]))
+            .unwrap();
+        let d4 = db.get_work_detail(work_id, "", "tok").unwrap();
+        assert_eq!(d4.summary.title, "DLsite官方标题");
+        assert!(!d4.summary.title_locked);
+
+        // Cloud purchase title lock & restore
+        db.replace_dlsite_purchases(&[DlsitePurchaseInsert {
+            work_code: "RJ200002".into(),
+            title: "Play原始标题".into(),
+            work_type: "audio".into(),
+            dlsite_work_type: Some("SOU".into()),
+            circle_name: None,
+            circle_id: None,
+            age_rating: "all".into(),
+            cover_url: None,
+            thumb_url: None,
+            purchased_at: Some("2026-01-01".into()),
+            release_date: None,
+            updated_at: None,
+            content_size_bytes: 512,
+            downloadable: true,
+            cvs: vec![],
+            tags: vec![],
+        }])
+        .unwrap();
+
+        let locked_p = db
+            .update_dlsite_purchase_title("RJ200002", Some("云端自定义标题"))
+            .unwrap();
+        assert_eq!(locked_p.title, "云端自定义标题");
+        assert_eq!(locked_p.original_title.as_deref(), Some("Play原始标题"));
+        assert!(locked_p.title_locked);
+
+        // Applying scraped metadata enriches fields and keeps custom title displayed
+        db.apply_scraped_purchase_metadata(
+            "RJ200002",
+            &sample_meta("DLsite云端官方名", vec!["ASMR", "治愈"]),
+        )
+        .unwrap();
+        let fetched_p = db.get_dlsite_purchase("RJ200002").unwrap().unwrap();
+        assert_eq!(fetched_p.title, "云端自定义标题");
+        assert_eq!(fetched_p.original_title.as_deref(), Some("Play原始标题"));
+        assert!(fetched_p.title_locked);
+        assert!(fetched_p.metadata_fetched);
+        assert_eq!(fetched_p.tags, vec!["ASMR", "治愈"]);
+        assert_eq!(fetched_p.description.as_deref(), Some("作品详细简介"));
+        assert_eq!(fetched_p.illustrators, vec!["画师A"]);
+        assert_eq!(fetched_p.scenarios, vec!["剧本B"]);
+
+        // Search finds cloud work by original_title
+        let by_orig = db
+            .list_dlsite_purchases(&DlsitePurchaseQuery {
+                search: Some("Play原始标题".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(by_orig.total, 1);
+
+        // Clearing custom title reveals scraped title
+        let restored_p = db.update_dlsite_purchase_title("RJ200002", Some("")).unwrap();
+        assert_eq!(restored_p.title, "DLsite云端官方名");
+        assert!(!restored_p.title_locked);
+    }
+
+    #[test]
+    fn replace_dlsite_purchases_preserves_enriched_metadata_and_custom_title() {
+        let tmp = tempdir().unwrap();
+        let db = Database::open(&tmp.path().join("resync.db")).unwrap();
+
+        let base_item = DlsitePurchaseInsert {
+            work_code: "RJ300003".into(),
+            title: "Play标题v1".into(),
+            work_type: "audio".into(),
+            dlsite_work_type: Some("SOU".into()),
+            circle_name: Some("旧社团".into()),
+            circle_id: None,
+            age_rating: "unknown".into(),
+            cover_url: Some("https://img.example/v1.jpg".into()),
+            thumb_url: None,
+            purchased_at: Some("2026-02-01".into()),
+            release_date: None,
+            updated_at: None,
+            content_size_bytes: 1024,
+            downloadable: true,
+            cvs: vec![],
+            tags: vec![],
+        };
+        db.replace_dlsite_purchases(&[base_item]).unwrap();
+        db.update_dlsite_purchase_title("RJ300003", Some("手动命名")).unwrap();
+        db.apply_scraped_purchase_metadata(
+            "RJ300003",
+            &sample_meta("DLsite完整标题", vec!["耳语", "催眠"]),
+        )
+        .unwrap();
+
+        // Re-sync with sparse Play payload
+        db.replace_dlsite_purchases(&[DlsitePurchaseInsert {
+            work_code: "RJ300003".into(),
+            title: "Play标题v2".into(),
+            work_type: "audio".into(),
+            dlsite_work_type: Some("SOU".into()),
+            circle_name: None,
+            circle_id: None,
+            age_rating: "unknown".into(),
+            cover_url: Some("https://img.example/v2.jpg".into()),
+            thumb_url: None,
+            purchased_at: Some("2026-02-01".into()),
+            release_date: None,
+            updated_at: Some("2026-03-01".into()),
+            content_size_bytes: 2048,
+            downloadable: true,
+            cvs: vec![],
+            tags: vec![],
+        }])
+        .unwrap();
+
+        let p = db.get_dlsite_purchase("RJ300003").unwrap().unwrap();
+        assert_eq!(p.title, "手动命名");
+        assert!(p.title_locked);
+        assert!(p.metadata_fetched);
+        assert_eq!(p.original_title.as_deref(), Some("Play标题v1"));
+        assert_eq!(p.tags, vec!["耳语", "催眠"]);
+        assert_eq!(p.cvs, vec!["声优X"]);
+        assert_eq!(p.description.as_deref(), Some("作品详细简介"));
+        assert_eq!(p.dlsite_rating, Some(4.85));
+        assert_eq!(p.dlsite_review_count, 120);
+        assert_eq!(p.illustrators, vec!["画师A"]);
+        assert_eq!(p.scenarios, vec!["剧本B"]);
+        assert_eq!(p.cover_url.as_deref(), Some("https://img.example/v2.jpg"));
+        assert_eq!(p.content_size_bytes, 2048);
+
+        // Clearing custom title shows preserved DLsite title (not Play标题v2)
+        let unlocked = db.update_dlsite_purchase_title("RJ300003", None).unwrap();
+        assert_eq!(unlocked.title, "DLsite完整标题");
+    }
+
+    #[test]
+    fn unfetched_targets_and_counts_cover_local_and_cloud_deduplicated() {
+        let tmp = tempdir().unwrap();
+        let db = Database::open(&tmp.path().join("targets.db")).unwrap();
+        let root = db
+            .add_library_root(&tmp.path().to_string_lossy(), Some("lib".into()))
+            .unwrap();
+
+        // Local unscraped RJ400001
+        let (local1, _) = db
+            .upsert_scanned_work(&ScannedWorkInsert {
+                root_id: root.id,
+                work_code: Some("rj400001".into()),
+                source_type: "dlsite".into(),
+                title: "本地未获取".into(),
+                work_type: "audio".into(),
+                source_path: tmp.path().join("RJ400001").to_string_lossy().to_string(),
+                is_archive: false,
+                archive_format: None,
+                cover_path: None,
+                has_subtitles: false,
+                audio_count: 1,
+                image_count: 0,
+                pdf_count: 0,
+                game_exe_count: 0,
+                total_duration_sec: 10.0,
+                total_size_bytes: 10,
+                default_launch_target: None,
+                inferred_circle: None,
+                files: vec![],
+                subtitle_matches: HashMap::new(),
+            })
+            .unwrap();
+
+        // Local scraped RJ400002
+        let (local2, _) = db
+            .upsert_scanned_work(&ScannedWorkInsert {
+                root_id: root.id,
+                work_code: Some("RJ400002".into()),
+                source_type: "dlsite".into(),
+                title: "本地已获取".into(),
+                work_type: "audio".into(),
+                source_path: tmp.path().join("RJ400002").to_string_lossy().to_string(),
+                is_archive: false,
+                archive_format: None,
+                cover_path: None,
+                has_subtitles: false,
+                audio_count: 1,
+                image_count: 0,
+                pdf_count: 0,
+                game_exe_count: 0,
+                total_duration_sec: 10.0,
+                total_size_bytes: 10,
+                default_launch_target: None,
+                inferred_circle: None,
+                files: vec![],
+                subtitle_matches: HashMap::new(),
+            })
+            .unwrap();
+        db.apply_scraped_metadata(local2, &sample_meta("已获取", vec!["t"]))
+            .unwrap();
+
+        // Local without work_code (not eligible)
+        db.upsert_scanned_work(&ScannedWorkInsert {
+            root_id: root.id,
+            work_code: None,
+            source_type: "local".into(),
+            title: "无编号作品".into(),
+            work_type: "audio".into(),
+            source_path: tmp.path().join("NOCODE").to_string_lossy().to_string(),
+            is_archive: false,
+            archive_format: None,
+            cover_path: None,
+            has_subtitles: false,
+            audio_count: 1,
+            image_count: 0,
+            pdf_count: 0,
+            game_exe_count: 0,
+            total_duration_sec: 10.0,
+            total_size_bytes: 10,
+            default_launch_target: None,
+            inferred_circle: None,
+            files: vec![],
+            subtitle_matches: HashMap::new(),
+        })
+        .unwrap();
+
+        // Cloud purchases: RJ400001 (dup with local), RJ400003 (cloud unfetched), RJ400004 (cloud fetched)
+        let mk = |code: &str, title: &str| DlsitePurchaseInsert {
+            work_code: code.into(),
+            title: title.into(),
+            work_type: "audio".into(),
+            dlsite_work_type: Some("SOU".into()),
+            circle_name: None,
+            circle_id: None,
+            age_rating: "all".into(),
+            cover_url: None,
+            thumb_url: None,
+            purchased_at: Some("2026-01-01".into()),
+            release_date: None,
+            updated_at: None,
+            content_size_bytes: 10,
+            downloadable: true,
+            cvs: vec![],
+            tags: vec![],
+        };
+        db.replace_dlsite_purchases(&[
+            mk("RJ400001", "云端重复"),
+            mk("RJ400003", "云端未获取"),
+            mk("RJ400004", "云端已获取"),
+        ])
+        .unwrap();
+        db.apply_scraped_purchase_metadata("RJ400004", &sample_meta("云端已获取详情", vec!["c1"]))
+            .unwrap();
+
+        let targets = db.list_unfetched_metadata_targets().unwrap();
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].local_work_id, Some(local1));
+        assert_eq!(targets[0].work_code, "RJ400001");
+        assert_eq!(targets[1].local_work_id, None);
+        assert_eq!(targets[1].work_code, "RJ400003");
+
+        let (remaining, eligible) = db.get_metadata_fetch_counts().unwrap();
+        assert_eq!(remaining, 2);
+        assert_eq!(eligible, 4);
+
+        // Unified library reflects metadata_fetched on cloud-only items & exposes cloud tags
+        let unified = db.list_works(&WorkQuery::default(), "", "tok").unwrap();
+        let c3 = unified
+            .items
+            .iter()
+            .find(|w| w.work_code.as_deref() == Some("RJ400003"))
+            .unwrap();
+        assert!(!c3.metadata_scraped);
+        let c4 = unified
+            .items
+            .iter()
+            .find(|w| w.work_code.as_deref() == Some("RJ400004"))
+            .unwrap();
+        assert!(c4.metadata_scraped);
+        assert_eq!(c4.dlsite_rating, Some(4.85));
+        assert!(db.list_tags().unwrap().iter().any(|t| t.name == "c1"));
+    }
+
+    #[test]
+    fn app_settings_defaults_and_glass_mode_persistence() {
+        let defaults = AppSettings::default();
+        assert!(defaults.auto_scrape_on_scan);
+        assert_eq!(defaults.glass_mode, "standard");
+
+        let tmp = tempdir().unwrap();
+        let db = Database::open(&tmp.path().join("settings.db")).unwrap();
+
+        // Missing autoScrapeOnScan / glassMode keys in legacy app_settings JSON default properly
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('app_settings', ?1)",
+                params![r#"{"dlsiteLocale":"ja_JP","proxyUrl":"","scrapeDelayMs":500,"cacheMaxMb":256,"theme":"dark"}"#],
+            )
+            .unwrap();
+        }
+        let loaded = db.get_settings().unwrap();
+        assert!(loaded.auto_scrape_on_scan);
+        assert_eq!(loaded.glass_mode, "standard");
+
+        // Saving persists glass_mode row under key 'glass_mode'
+        let mut updated = loaded.clone();
+        updated.glass_mode = "enhanced".into();
+        updated.auto_scrape_on_scan = false;
+        db.save_settings(&updated).unwrap();
+
+        let reloaded = db.get_settings().unwrap();
+        assert_eq!(reloaded.glass_mode, "enhanced");
+        assert!(!reloaded.auto_scrape_on_scan);
+
+        let raw_glass: String = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'glass_mode'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(raw_glass, "enhanced");
     }
 }

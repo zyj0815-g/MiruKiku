@@ -48,6 +48,8 @@ pub struct WorkSummary {
     pub last_track_id: Option<i64>,
     pub last_position_sec: f64,
     pub metadata_scraped: bool,
+    #[serde(default)]
+    pub title_locked: bool,
     pub created_at: String,
     pub updated_at: String,
     pub cvs: Vec<String>,
@@ -219,6 +221,14 @@ fn default_accent_color() -> String {
     "#0071e3".to_string()
 }
 
+fn default_glass_mode() -> String {
+    "standard".to_string()
+}
+
+fn default_auto_scrape_on_scan() -> bool {
+    true
+}
+
 fn default_shortcuts() -> HashMap<String, String> {
     HashMap::new()
 }
@@ -243,6 +253,9 @@ pub struct AppSettings {
     pub theme: String, // "system" | "dark" | "light"
     #[serde(default = "default_accent_color")]
     pub accent_color: String,
+    #[serde(default = "default_glass_mode")]
+    pub glass_mode: String, // "standard" | "enhanced" | "off"
+    #[serde(default = "default_auto_scrape_on_scan")]
     pub auto_scrape_on_scan: bool,
     #[serde(default)]
     pub download_dir: String,
@@ -264,7 +277,8 @@ impl Default for AppSettings {
             cache_max_mb: 512,
             theme: "system".to_string(),
             accent_color: default_accent_color(),
-            auto_scrape_on_scan: false,
+            glass_mode: default_glass_mode(),
+            auto_scrape_on_scan: true,
             download_dir: String::new(),
             shortcuts: default_shortcuts(),
             global_hotkeys_enabled: false,
@@ -367,11 +381,42 @@ pub struct DlsiteAccountStatus {
     pub login_window_open: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetadataFetchProgress {
+    pub running: bool,
+    pub cancelled: bool,
+    pub total: usize,
+    pub completed: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub current_code: Option<String>,
+    pub current_title: Option<String>,
+    pub unfetched_remaining: usize,
+    pub total_eligible: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DlsitePurchasedWork {
     pub work_code: String,
     pub title: String,
+    #[serde(default)]
+    pub original_title: Option<String>,
+    #[serde(default)]
+    pub title_locked: bool,
+    #[serde(default)]
+    pub metadata_fetched: bool,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub dlsite_rating: Option<f64>,
+    #[serde(default)]
+    pub dlsite_review_count: i64,
+    #[serde(default)]
+    pub illustrators: Vec<String>,
+    #[serde(default)]
+    pub scenarios: Vec<String>,
     pub work_type: String,
     pub dlsite_work_type: Option<String>,
     pub circle_name: Option<String>,

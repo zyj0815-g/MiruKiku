@@ -145,16 +145,15 @@ mod imp {
     };
     use windows::Win32::UI::Shell::{
         DefSubclassProc, ITaskbarList3, SetWindowSubclass, TaskbarList, TBPF_NOPROGRESS,
-        TBPF_NORMAL, TBPF_PAUSED, THB_BITMAP, THB_FLAGS, THB_ICON, THB_TOOLTIP, THBF_DISABLED,
-        THBF_ENABLED, THUMBBUTTON, THUMBBUTTONMASK,
+        TBPF_NORMAL, TBPF_PAUSED, THBF_DISABLED, THBF_ENABLED, THBN_CLICKED, THB_BITMAP,
+        THB_FLAGS, THB_ICON, THB_TOOLTIP, THUMBBUTTON, THUMBBUTTONMASK,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateIconIndirect, DestroyIcon, RegisterWindowMessageW, HICON, ICONINFO, WM_COMMAND,
-        WM_HOTKEY,
+        ChangeWindowMessageFilterEx, CreateIconIndirect, DestroyIcon, RegisterWindowMessageW,
+        HICON, ICONINFO, MSGFLT_ALLOW, WM_COMMAND, WM_HOTKEY,
     };
 
     const SUBCLASS_ID: usize = 0x4D4B_5442; // "MKTB"
-    const THBN_CLICKED: u32 = 0x1800;
 
     const ID_PREV: u32 = 1001;
     const ID_PLAY_PAUSE: u32 = 1002;
@@ -472,6 +471,25 @@ mod imp {
 
     static TASKBAR_MSG: OnceLock<u32> = OnceLock::new();
 
+    /// Dispatch native actions outside `subclass_proc` so WebView2 COM calls never hit
+    /// `RPC_E_CANTCALLOUT_ININPUTSYNCCALL` during Explorer's input-synchronous `SendMessage`.
+    fn emit_native_action_async(app: tauri::AppHandle, action: &'static str) {
+        tauri::async_runtime::spawn(async move {
+            let res = if let Some(win) = app.get_webview_window("main") {
+                win.emit("player:native-action", action)
+            } else {
+                app.emit("player:native-action", action)
+            };
+            if let Err(e) = res {
+                tracing::warn!(
+                    "Failed to emit native player action '{}': {}",
+                    action,
+                    e
+                );
+            }
+        });
+    }
+
     unsafe extern "system" fn subclass_proc(
         hwnd: HWND,
         msg: u32,
@@ -503,13 +521,14 @@ mod imp {
                     _ => None,
                 };
                 if let Some(act) = action {
-                    MAIN_STATE.with(|cell| {
-                        if let Ok(guard) = cell.try_borrow() {
-                            if let Some(st) = guard.as_ref() {
-                                let _ = st.app.emit("player:native-action", act);
-                            }
-                        }
+                    let app_opt = MAIN_STATE.with(|cell| {
+                        cell.try_borrow()
+                            .ok()
+                            .and_then(|guard| guard.as_ref().map(|st| st.app.clone()))
                     });
+                    if let Some(app) = app_opt {
+                        emit_native_action_async(app, act);
+                    }
                     return LRESULT(0);
                 }
             }
@@ -523,13 +542,14 @@ mod imp {
                 _ => None,
             };
             if let Some(act) = action {
-                MAIN_STATE.with(|cell| {
-                    if let Ok(guard) = cell.try_borrow() {
-                        if let Some(st) = guard.as_ref() {
-                            let _ = st.app.emit("player:native-action", act);
-                        }
-                    }
+                let app_opt = MAIN_STATE.with(|cell| {
+                    cell.try_borrow()
+                        .ok()
+                        .and_then(|guard| guard.as_ref().map(|st| st.app.clone()))
                 });
+                if let Some(app) = app_opt {
+                    emit_native_action_async(app, act);
+                }
                 return LRESULT(0);
             }
         }
@@ -552,6 +572,12 @@ mod imp {
             let msg_name: Vec<u16> = "TaskbarButtonCreated\0".encode_utf16().collect();
             let tb_msg = unsafe { RegisterWindowMessageW(PCWSTR(msg_name.as_ptr())) };
             let _ = TASKBAR_MSG.set(tb_msg);
+            unsafe {
+                if tb_msg != 0 {
+                    let _ = ChangeWindowMessageFilterEx(hwnd, tb_msg, MSGFLT_ALLOW, None);
+                }
+                let _ = ChangeWindowMessageFilterEx(hwnd, WM_COMMAND, MSGFLT_ALLOW, None);
+            }
 
             MAIN_STATE.with(|cell| {
                 let mut guard = cell.borrow_mut();

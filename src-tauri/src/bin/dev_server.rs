@@ -53,7 +53,10 @@ async fn dispatch_cmd(
             let root_id = payload["rootId"].as_i64().unwrap_or(0);
             let s = svc.clone();
             match tokio::task::spawn_blocking(move || s.scan_root(root_id)).await {
-                Ok(Ok(v)) => ok_json(v),
+                Ok(Ok(v)) => {
+                    let _ = svc.start_metadata_fetch_queue(None, false);
+                    ok_json(v)
+                }
                 Ok(Err(e)) => err_json(e),
                 Err(e) => err_json(e),
             }
@@ -61,7 +64,10 @@ async fn dispatch_cmd(
         "scan_all_libraries" => {
             let s = svc.clone();
             match tokio::task::spawn_blocking(move || s.scan_all_roots()).await {
-                Ok(Ok(v)) => ok_json(v),
+                Ok(Ok(v)) => {
+                    let _ = svc.start_metadata_fetch_queue(None, false);
+                    ok_json(v)
+                }
                 Ok(Err(e)) => err_json(e),
                 Err(e) => err_json(e),
             }
@@ -90,6 +96,44 @@ async fn dispatch_cmd(
                 Err(e) => err_json(e),
             }
         }
+        "update_work_title" => {
+            let work_id = payload["workId"].as_i64().unwrap_or(0);
+            let title = payload["title"].as_str().map(|s| s.to_string());
+            match svc.update_work_title(work_id, title) {
+                Ok(v) => ok_json(v),
+                Err(e) => err_json(e),
+            }
+        }
+        "update_dlsite_purchase_title" => {
+            let work_code = payload["workCode"].as_str().unwrap_or_default().to_string();
+            let title = payload["title"].as_str().map(|s| s.to_string());
+            match svc.update_dlsite_purchase_title(work_code, title) {
+                Ok(v) => ok_json(v),
+                Err(e) => err_json(e),
+            }
+        }
+        "scrape_dlsite_purchase_metadata" => {
+            let work_code = payload["workCode"].as_str().unwrap_or_default().to_string();
+            match svc.scrape_dlsite_purchase_metadata(work_code).await {
+                Ok(v) => ok_json(v),
+                Err(e) => err_json(e),
+            }
+        }
+        "get_metadata_fetch_progress" => match svc.get_metadata_fetch_progress() {
+            Ok(v) => ok_json(v),
+            Err(e) => err_json(e),
+        },
+        "start_metadata_fetch_queue" => {
+            let force_manual = payload["forceManual"].as_bool().unwrap_or(false);
+            match svc.start_metadata_fetch_queue(None, force_manual) {
+                Ok(v) => ok_json(v),
+                Err(e) => err_json(e),
+            }
+        }
+        "cancel_metadata_fetch_queue" => match svc.cancel_metadata_fetch_queue() {
+            Ok(v) => ok_json(v),
+            Err(e) => err_json(e),
+        },
         "set_work_cover_from_file" => {
             let work_id = payload["workId"].as_i64().unwrap_or(0);
             let image_path = payload["imagePath"].as_str().unwrap_or_default().to_string();

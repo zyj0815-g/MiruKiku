@@ -5,11 +5,11 @@ import {
   Clock,
   Cloud,
   FolderHeart,
-  FolderSync,
   Gamepad2,
   Headphones,
   Home,
   LayoutGrid,
+  Loader2,
   Mic,
   Monitor,
   Moon,
@@ -24,12 +24,20 @@ import {
   Trash2,
   User,
 } from 'lucide-react';
-import { useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+} from 'react';
 import type {
   AppSettings,
   Collection,
   DlsiteAccountStatus,
   LibraryStats,
+  MetadataFetchProgress,
 } from '../types';
 import { useContextMenu } from './ContextMenu';
 
@@ -51,10 +59,11 @@ interface SidebarProps {
   dlsiteAccount: DlsiteAccountStatus | null;
   theme: AppSettings['theme'];
   favoritesCount?: number;
+  metadataProgress?: MetadataFetchProgress | null;
   collapsed: boolean;
   onNavigate: (next: NavSection) => void;
   onToggleCollapse: () => void;
-  onOpenLibraryManager: () => void;
+  onOpenMediaSettings: () => void;
   onOpenSettings: () => void;
   onToggleTheme: () => void;
   onCreateCollection: (name: string) => Promise<void>;
@@ -68,10 +77,11 @@ export function Sidebar({
   dlsiteAccount,
   theme,
   favoritesCount,
+  metadataProgress,
   collapsed,
   onNavigate,
   onToggleCollapse,
-  onOpenLibraryManager,
+  onOpenMediaSettings,
   onOpenSettings,
   onToggleTheme,
   onCreateCollection,
@@ -82,6 +92,215 @@ export function Sidebar({
   const [libraryOpen, setLibraryOpen] = useState(true);
   const [pinnedOpen, setPinnedOpen] = useState(true);
   const { openMenu } = useContextMenu();
+
+  // Sliding active pill indicator state & refs
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const hasInitRef = useRef(false);
+  const rafRef = useRef<number | null>(null);
+  const trackRafRef = useRef<number | null>(null);
+  const settleTimerRef = useRef<number | null>(null);
+  const collapseTrackRef = useRef(false);
+  const [pillVisible, setPillVisible] = useState(false);
+  const [pillReady, setPillReady] = useState(false);
+  const [collapseTracking, setCollapseTracking] = useState(false);
+  const [pillStyle, setPillStyle] = useState<CSSProperties>({
+    opacity: 0,
+    transform: 'translate3d(0, 0, 0)',
+    width: 0,
+    height: 0,
+  });
+
+  const hidePill = useCallback(() => {
+    setPillVisible(false);
+    setPillStyle((prev) => (prev.opacity === 0 ? prev : { ...prev, opacity: 0 }));
+  }, []);
+
+  const stopCollapseTracking = useCallback(() => {
+    if (trackRafRef.current !== null) {
+      cancelAnimationFrame(trackRafRef.current);
+      trackRafRef.current = null;
+    }
+    if (settleTimerRef.current !== null) {
+      window.clearTimeout(settleTimerRef.current);
+      settleTimerRef.current = null;
+    }
+    if (collapseTrackRef.current) {
+      collapseTrackRef.current = false;
+      setCollapseTracking(false);
+    }
+  }, []);
+
+  const measurePill = useCallback(
+    (shouldScrollIntoView = false) => {
+      const scrollEl = scrollRef.current;
+      if (!scrollEl) {
+        hidePill();
+        return;
+      }
+
+      const activeEl = scrollEl.querySelector<HTMLElement>('.nav-item.active');
+      if (
+        !activeEl ||
+        activeEl.closest('.sidebar-collapse.collapsed') !== null
+      ) {
+        hidePill();
+        return;
+      }
+
+      const scrollRect = scrollEl.getBoundingClientRect();
+      const activeRect = activeEl.getBoundingClientRect();
+      if (activeRect.width <= 0 || activeRect.height <= 0) {
+        hidePill();
+        return;
+      }
+
+      // Hide pill while any enclosing .sidebar-collapse-inner clips the active item
+      // so the button uses its native clipped active background until fully revealed.
+      let ancestor: HTMLElement | null = activeEl.parentElement;
+      while (ancestor && ancestor !== scrollEl) {
+        if (ancestor.classList.contains('sidebar-collapse-inner')) {
+          const innerRect = ancestor.getBoundingClientRect();
+          if (
+            innerRect.height < activeRect.height * 0.9 ||
+            activeRect.bottom > innerRect.bottom + 1 ||
+            activeRect.top < innerRect.top - 1
+          ) {
+            hidePill();
+            return;
+          }
+        }
+        ancestor = ancestor.parentElement;
+      }
+
+      const top = activeRect.top - scrollRect.top + scrollEl.scrollTop;
+      const left = activeRect.left - scrollRect.left + scrollEl.scrollLeft;
+      const width = activeRect.width;
+      const height = activeRect.height;
+      const transform = `translate3d(${left}px, ${top}px, 0)`;
+      const widthPx = `${width}px`;
+      const heightPx = `${height}px`;
+
+      setPillStyle((prev) =>
+        prev.opacity === 1 &&
+        prev.transform === transform &&
+        prev.width === widthPx &&
+        prev.height === heightPx
+          ? prev
+          : {
+              transform,
+              width: widthPx,
+              height: heightPx,
+              opacity: 1,
+            },
+      );
+      setPillVisible(true);
+
+      if (!hasInitRef.current) {
+        hasInitRef.current = true;
+        if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+        rafRef.current = requestAnimationFrame(() => {
+          rafRef.current = null;
+          setPillReady(true);
+        });
+      }
+
+      if (shouldScrollIntoView) {
+        const viewTop = scrollEl.scrollTop;
+        const viewBottom = viewTop + scrollEl.clientHeight;
+        if (top < viewTop || top + height > viewBottom) {
+          activeEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+        }
+      }
+    },
+    [hidePill],
+  );
+
+  // Active nav switch: cancel collapse tracking so normal glide uses spring transition
+  useLayoutEffect(() => {
+    stopCollapseTracking();
+    measurePill(true);
+  }, [active, stopCollapseTracking, measurePill]);
+
+  // Re-measure when collection list, inline add input, or group state changes
+  useLayoutEffect(() => {
+    measurePill(false);
+  }, [libraryOpen, pinnedOpen, collections.length, creating, measurePill]);
+
+  // Start frame-by-frame pill tracking (no-transition) when a collapsible group animates
+  const startCollapseTracking = useCallback(() => {
+    if (
+      typeof window !== 'undefined' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    ) {
+      return;
+    }
+    stopCollapseTracking();
+    collapseTrackRef.current = true;
+    setCollapseTracking(true);
+
+    const tick = () => {
+      if (!collapseTrackRef.current) return;
+      measurePill(false);
+      trackRafRef.current = requestAnimationFrame(tick);
+    };
+    trackRafRef.current = requestAnimationFrame(tick);
+
+    settleTimerRef.current = window.setTimeout(() => {
+      measurePill(false);
+      stopCollapseTracking();
+    }, 380);
+  }, [measurePill, stopCollapseTracking]);
+
+  const handleToggleLibrary = () => {
+    startCollapseTracking();
+    setLibraryOpen((v) => !v);
+  };
+
+  const handleTogglePinned = () => {
+    startCollapseTracking();
+    setPinnedOpen((v) => !v);
+  };
+
+  const handleOpenNewCollection = () => {
+    if (!pinnedOpen) {
+      startCollapseTracking();
+      setPinnedOpen(true);
+    }
+    setCreating((v) => !v);
+  };
+
+  // Observe container resize & collapse transition end
+  useEffect(() => {
+    const scrollEl = scrollRef.current;
+    if (!scrollEl) return;
+
+    const ro = new ResizeObserver(() => {
+      measurePill(false);
+    });
+    ro.observe(scrollEl);
+
+    const onTransitionEnd = (e: TransitionEvent) => {
+      if (
+        e.propertyName === 'grid-template-rows' &&
+        e.target instanceof HTMLElement &&
+        e.target.classList.contains('sidebar-collapse')
+      ) {
+        measurePill(false);
+        stopCollapseTracking();
+      }
+    };
+    scrollEl.addEventListener('transitionend', onTransitionEnd);
+
+    return () => {
+      ro.disconnect();
+      scrollEl.removeEventListener('transitionend', onTransitionEnd);
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      stopCollapseTracking();
+    };
+  }, [measurePill, stopCollapseTracking]);
 
   const handleCreate = async () => {
     const trimmed = newName.trim();
@@ -104,18 +323,16 @@ export function Sidebar({
       aria-label="主导航栏"
       aria-hidden={collapsed}
     >
-      {/* Top Action Bar matching iPadOS 26 Music: pill button left + circle collapse right */}
-      <div className="sidebar-top-bar">
-        <button
-          id="btn-sidebar-library"
-          type="button"
-          className="sidebar-pill-btn"
-          title="管理本地媒体库、扫描与刮削"
-          onClick={onOpenLibraryManager}
-        >
-          <FolderSync size={14} />
-          媒体库
-        </button>
+      {/* Top Action Bar: brand header left + circle collapse right */}
+      <div className="sidebar-top-bar" data-tauri-drag-region>
+        <div className="sidebar-brand" data-tauri-drag-region>
+          <span className="sidebar-brand-mark" data-tauri-drag-region>
+            見聴
+          </span>
+          <span className="sidebar-brand-title" data-tauri-drag-region>
+            MiruKiku
+          </span>
+        </div>
         <button
           id="btn-toggle-sidebar"
           type="button"
@@ -128,7 +345,15 @@ export function Sidebar({
         </button>
       </div>
 
-      <div className="sidebar-scroll">
+      <div
+        ref={scrollRef}
+        className={`sidebar-scroll ${pillVisible ? 'has-sliding-pill' : ''}`}
+      >
+        <div
+          className={`sidebar-active-pill ${pillReady && !collapseTracking ? '' : 'no-transition'}`}
+          style={pillStyle}
+          aria-hidden="true"
+        />
         {/* Primary Navigation */}
         <nav className="nav-list" aria-label="主要导航">
           <button
@@ -189,7 +414,7 @@ export function Sidebar({
             type="button"
             className="sidebar-group-toggle"
             aria-expanded={libraryOpen}
-            onClick={() => setLibraryOpen((v) => !v)}
+            onClick={handleToggleLibrary}
           >
             <span>资料库</span>
             <ChevronDown
@@ -198,8 +423,13 @@ export function Sidebar({
             />
           </button>
 
-          {libraryOpen && (
-            <div className="sidebar-group-body">
+          <div
+            className={`sidebar-collapse ${libraryOpen ? '' : 'collapsed'}`}
+            aria-hidden={!libraryOpen}
+            inert={!libraryOpen || undefined}
+          >
+            <div className="sidebar-collapse-inner">
+              <div className="sidebar-group-body">
               {/* Sub-collapsible Pinned & Collections */}
               <div className="sidebar-subgroup">
                 <div className="sidebar-subgroup-head">
@@ -207,7 +437,7 @@ export function Sidebar({
                     type="button"
                     className="sidebar-sub-toggle"
                     aria-expanded={pinnedOpen}
-                    onClick={() => setPinnedOpen((v) => !v)}
+                    onClick={handleTogglePinned}
                   >
                     <Pin size={14} className="sidebar-pin-icon" />
                     <span>置顶与收藏夹</span>
@@ -222,17 +452,19 @@ export function Sidebar({
                     className="sidebar-mini-add"
                     title="新建收藏夹"
                     aria-label="新建收藏夹"
-                    onClick={() => {
-                      setPinnedOpen(true);
-                      setCreating((v) => !v);
-                    }}
+                    onClick={handleOpenNewCollection}
                   >
                     <Plus size={14} />
                   </button>
                 </div>
 
-                {pinnedOpen && (
-                  <div className="nav-list">
+                <div
+                  className={`sidebar-collapse ${pinnedOpen ? '' : 'collapsed'}`}
+                  aria-hidden={!pinnedOpen}
+                  inert={!pinnedOpen || undefined}
+                >
+                  <div className="sidebar-collapse-inner">
+                    <div className="nav-list">
                     <button
                       id="nav-favorites"
                       type="button"
@@ -333,8 +565,9 @@ export function Sidebar({
                         </button>
                       </div>
                     ))}
+                    </div>
                   </div>
-                )}
+                </div>
               </div>
 
               {/* Library category links */}
@@ -452,9 +685,25 @@ export function Sidebar({
                 </button>
               </nav>
             </div>
-          )}
+            </div>
+          </div>
         </div>
       </div>
+
+      {/* Live Metadata Fetch Status Pill */}
+      {metadataProgress?.running && (
+        <button
+          type="button"
+          className="sidebar-fetch-pill"
+          onClick={onOpenMediaSettings}
+        >
+          <Loader2 size={13} className="spin" />
+          <span>
+            获取 DLsite 资料 {metadataProgress.completed}/
+            {metadataProgress.total}
+          </span>
+        </button>
+      )}
 
       {/* Pinned Bottom Account Footer matching Screenshot 2 */}
       <div className="sidebar-footer">
@@ -511,8 +760,8 @@ export function Sidebar({
             id="btn-open-settings"
             type="button"
             className="btn-circle-ghost"
-            title="偏好、外观与主题色设置"
-            aria-label="偏好、外观与主题色设置"
+            title="设置"
+            aria-label="设置"
             onClick={onOpenSettings}
           >
             <Settings size={15} />

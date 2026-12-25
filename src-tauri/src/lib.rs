@@ -16,11 +16,11 @@ use crate::dlsite_play::{
 use crate::media_server::spawn_embedded_media_server;
 use crate::models::{
     AppSettings, BatchMountSubtitleReport, BatchScrapeReport, Collection, DlsiteAccountStatus,
-    DlsitePlayTreeResponse, DlsitePurchaseListResponse, DlsitePurchaseQuery, DlsiteSyncReport,
-    DownloadTaskState, FacetItem, GlobalHotkeySyncResult, LibraryRoot, LibraryStats,
-    MediaServerInfo, MountedSubtitle, ParsedSubtitle, ScanReport, ScrapeResult, StoredCookie,
-    TaskbarPlaybackState, TextPreview, TrackMatchInput, WorkDetail, WorkListResponse,
-    WorkMetadataPatch, WorkQuery,
+    DlsitePlayTreeResponse, DlsitePurchaseListResponse, DlsitePurchaseQuery, DlsitePurchasedWork,
+    DlsiteSyncReport, DownloadTaskState, FacetItem, GlobalHotkeySyncResult, LibraryRoot,
+    LibraryStats, MediaServerInfo, MetadataFetchProgress, MountedSubtitle, ParsedSubtitle,
+    ScanReport, ScrapeResult, StoredCookie, TaskbarPlaybackState, TextPreview, TrackMatchInput,
+    WorkDetail, WorkListResponse, WorkMetadataPatch, WorkQuery,
 };
 use crate::service::AppService;
 use sha2::{Digest, Sha256};
@@ -63,23 +63,31 @@ fn remove_library_root(svc: State<'_, Arc<AppService>>, root_id: i64) -> CmdResu
 
 #[tauri::command]
 async fn scan_library_root(
+    app: tauri::AppHandle,
     svc: State<'_, Arc<AppService>>,
     root_id: i64,
 ) -> CmdResult<ScanReport> {
-    let svc = svc.inner().clone();
-    tokio::task::spawn_blocking(move || svc.scan_root(root_id))
+    let svc_arc = svc.inner().clone();
+    let report = tokio::task::spawn_blocking(move || svc_arc.scan_root(root_id))
         .await
         .map_err(err_str)?
-        .map_err(err_str)
+        .map_err(err_str)?;
+    let _ = svc.inner().start_metadata_fetch_queue(Some(app), false);
+    Ok(report)
 }
 
 #[tauri::command]
-async fn scan_all_libraries(svc: State<'_, Arc<AppService>>) -> CmdResult<Vec<ScanReport>> {
-    let svc = svc.inner().clone();
-    tokio::task::spawn_blocking(move || svc.scan_all_roots())
+async fn scan_all_libraries(
+    app: tauri::AppHandle,
+    svc: State<'_, Arc<AppService>>,
+) -> CmdResult<Vec<ScanReport>> {
+    let svc_arc = svc.inner().clone();
+    let reports = tokio::task::spawn_blocking(move || svc_arc.scan_all_roots())
         .await
         .map_err(err_str)?
-        .map_err(err_str)
+        .map_err(err_str)?;
+    let _ = svc.inner().start_metadata_fetch_queue(Some(app), false);
+    Ok(reports)
 }
 
 #[tauri::command]
@@ -99,6 +107,60 @@ fn update_work_metadata(
     patch: WorkMetadataPatch,
 ) -> CmdResult<WorkDetail> {
     svc.update_work_metadata(work_id, patch).map_err(err_str)
+}
+
+#[tauri::command]
+fn update_work_title(
+    svc: State<'_, Arc<AppService>>,
+    work_id: i64,
+    title: Option<String>,
+) -> CmdResult<WorkDetail> {
+    svc.update_work_title(work_id, title).map_err(err_str)
+}
+
+#[tauri::command]
+fn update_dlsite_purchase_title(
+    svc: State<'_, Arc<AppService>>,
+    work_code: String,
+    title: Option<String>,
+) -> CmdResult<DlsitePurchasedWork> {
+    svc.update_dlsite_purchase_title(work_code, title)
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn scrape_dlsite_purchase_metadata(
+    svc: State<'_, Arc<AppService>>,
+    work_code: String,
+) -> CmdResult<ScrapeResult> {
+    svc.scrape_dlsite_purchase_metadata(work_code)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+fn get_metadata_fetch_progress(
+    svc: State<'_, Arc<AppService>>,
+) -> CmdResult<MetadataFetchProgress> {
+    svc.get_metadata_fetch_progress().map_err(err_str)
+}
+
+#[tauri::command]
+fn start_metadata_fetch_queue(
+    app: tauri::AppHandle,
+    svc: State<'_, Arc<AppService>>,
+    force_manual: bool,
+) -> CmdResult<MetadataFetchProgress> {
+    svc.inner()
+        .start_metadata_fetch_queue(Some(app), force_manual)
+        .map_err(err_str)
+}
+
+#[tauri::command]
+fn cancel_metadata_fetch_queue(
+    svc: State<'_, Arc<AppService>>,
+) -> CmdResult<MetadataFetchProgress> {
+    svc.cancel_metadata_fetch_queue().map_err(err_str)
 }
 
 #[tauri::command]
@@ -765,7 +827,9 @@ pub fn run() {
                 token,
                 play_cache,
             )?);
+            service.set_app_handle(app.handle().clone());
             let service_for_init = service.clone();
+            let service_for_fetch = service.clone();
             app.manage(service);
             win_integration::init_main_window(app.handle());
             if let Ok(settings) = service_for_init.get_settings() {
@@ -777,6 +841,11 @@ pub fn run() {
                     });
                 }
             }
+            let app_fetch = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                let _ = service_for_fetch.start_metadata_fetch_queue(Some(app_fetch), false);
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -789,11 +858,17 @@ pub fn run() {
             list_works,
             get_work_detail,
             update_work_metadata,
+            update_work_title,
+            update_dlsite_purchase_title,
             set_work_cover_from_file,
             set_work_cover_from_entry,
             delete_work,
             scrape_work_metadata,
+            scrape_dlsite_purchase_metadata,
             batch_scrape_unscraped,
+            get_metadata_fetch_progress,
+            start_metadata_fetch_queue,
+            cancel_metadata_fetch_queue,
             get_subtitle_cues,
             parse_external_subtitle,
             read_text_file,

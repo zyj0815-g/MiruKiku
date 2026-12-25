@@ -119,11 +119,16 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
 
   const pendingSeekRef = useRef<number | null>(null);
   const lastSavedAtRef = useRef<number>(0);
+  const currentTrackIdRef = useRef<number | null>(null);
 
   const currentTrack =
     currentIndex >= 0 && currentIndex < queue.length
       ? queue[currentIndex]
       : null;
+
+  useEffect(() => {
+    currentTrackIdRef.current = currentTrack?.id ?? null;
+  }, [currentTrack?.id]);
 
   // Initialize hidden <audio> element once
   useEffect(() => {
@@ -451,19 +456,84 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     setDrawerOpen(true);
   }, []);
 
+  const resumePlayback = useCallback(() => {
+    const el = audioRef.current;
+    if (!el || !currentTrack) return;
+    const targetTrackId = currentTrack.id;
+    const mediaUrl = currentTrack.mediaUrl;
+    ensureAudioGraph();
+    if (audioCtxRef.current?.state === 'suspended') {
+      void audioCtxRef.current.resume().catch(() => {});
+    }
+
+    const savedTime =
+      Number.isFinite(el.currentTime) && el.currentTime > 0
+        ? el.currentTime
+        : currentTime;
+
+    const needsReload =
+      Boolean(mediaUrl) &&
+      (Boolean(el.error) || (el.readyState === 0 && el.src !== mediaUrl));
+
+    if (needsReload && mediaUrl) {
+      pendingSeekRef.current = savedTime > 1 ? savedTime : pendingSeekRef.current;
+      el.src = mediaUrl;
+      el.load();
+    }
+
+    const attemptPlay = () =>
+      el
+        .play()
+        .then(() => {
+          if (currentTrackIdRef.current === targetTrackId) {
+            setIsPlaying(true);
+          }
+        });
+
+    void attemptPlay().catch(() => {
+      // Retry once in case an online DLsite Play stream dropped while paused
+      if (!mediaUrl || currentTrackIdRef.current !== targetTrackId) {
+        setIsPlaying(false);
+        return;
+      }
+      const retryTime =
+        Number.isFinite(el.currentTime) && el.currentTime > 0
+          ? el.currentTime
+          : savedTime;
+      pendingSeekRef.current = retryTime > 1 ? retryTime : null;
+      el.src = mediaUrl;
+      el.load();
+      void el
+        .play()
+        .then(() => {
+          if (currentTrackIdRef.current === targetTrackId) {
+            setIsPlaying(true);
+          }
+        })
+        .catch(() => {
+          if (currentTrackIdRef.current === targetTrackId) {
+            setIsPlaying(false);
+          }
+        });
+    });
+  }, [currentTrack, currentTime, ensureAudioGraph]);
+
+  const pausePlayback = useCallback(() => {
+    const el = audioRef.current;
+    if (!el) return;
+    el.pause();
+    setIsPlaying(false);
+  }, []);
+
   const togglePlay = useCallback(() => {
     const el = audioRef.current;
     if (!el || !currentTrack) return;
-    ensureAudioGraph();
-    if (audioCtxRef.current?.state === 'suspended') {
-      void audioCtxRef.current.resume();
-    }
     if (el.paused) {
-      void el.play();
+      resumePlayback();
     } else {
-      el.pause();
+      pausePlayback();
     }
-  }, [currentTrack, ensureAudioGraph]);
+  }, [currentTrack, resumePlayback, pausePlayback]);
 
   const seek = useCallback((sec: number) => {
     const el = audioRef.current;
@@ -674,14 +744,14 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     return null;
   }, [subtitle, currentTime, subtitleOffsetSec]);
 
-  // Wire OS Media Session action handlers
+  // Wire OS Media Session action handlers with explicit play / pause actions
   useEffect(() => {
     if (!('mediaSession' in navigator)) return;
-    navigator.mediaSession.setActionHandler('play', togglePlay);
-    navigator.mediaSession.setActionHandler('pause', togglePlay);
+    navigator.mediaSession.setActionHandler('play', resumePlayback);
+    navigator.mediaSession.setActionHandler('pause', pausePlayback);
     navigator.mediaSession.setActionHandler('nexttrack', playNext);
     navigator.mediaSession.setActionHandler('previoustrack', playPrev);
-  }, [togglePlay, playNext, playPrev]);
+  }, [resumePlayback, pausePlayback, playNext, playPrev]);
 
   const value: AudioPlayerContextValue = {
     work,

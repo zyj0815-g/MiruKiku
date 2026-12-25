@@ -275,12 +275,16 @@ export function ComicReaderModal({ session, onClose }: ComicReaderModalProps) {
   return (
     <div className="reader-overlay" role="dialog" aria-label="漫画与PDF阅读器">
       {/* Top Toolbar */}
-      <div className="reader-toolbar">
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
-          <span className="pill pill-code">
+      <div className="reader-toolbar" data-tauri-drag-region>
+        <div
+          data-tauri-drag-region
+          style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}
+        >
+          <span className="pill pill-code" data-tauri-drag-region>
             {session.mode === 'pdf' ? 'PDF' : 'COMIC / CG'}
           </span>
           <span
+            data-tauri-drag-region
             style={{
               fontWeight: 600,
               fontSize: '13.5px',

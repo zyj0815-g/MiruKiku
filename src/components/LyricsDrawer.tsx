@@ -27,7 +27,9 @@ import {
   VolumeX,
 } from 'lucide-react';
 import {
+  useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -35,12 +37,24 @@ import {
 } from 'react';
 import { api, isTauriRuntime, pickSubtitlePath } from '../api/bridge';
 import { useAudioPlayer } from '../hooks/useAudioPlayer';
-import type { WorkDetail } from '../types';
+import type { MediaEntry, WorkDetail } from '../types';
 import { formatDuration } from '../utils/format';
 import { useContextMenu } from './ContextMenu';
 
 const SPEED_PRESETS = [0.5, 0.75, 0.9, 1.0, 1.15, 1.25, 1.5, 1.75, 2.0];
 const SLEEP_PRESETS = [15, 30, 45, 60, 90];
+const SHEET_EXIT_MS = 480;
+const SIDE_EXIT_MS = 400;
+const TOP_ACTIONS_EXIT_MS = 280;
+const FLIP_DURATION_MS = 500;
+const FLIP_FALLBACK_MS = 540;
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
 
 interface LyricsDrawerProps {
   onWorkUpdated?: (updated: WorkDetail) => void;
@@ -56,12 +70,321 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
   const [showTotalDuration, setShowTotalDuration] = useState(false);
   const [favBusy, setFavBusy] = useState(false);
   const activeLineRef = useRef<HTMLButtonElement | null>(null);
+  const sheetRef = useRef<HTMLElement | null>(null);
+  const leftColRef = useRef<HTMLDivElement | null>(null);
+  const coverFrameRef = useRef<HTMLDivElement | null>(null);
+  const prevLeftRectRef = useRef<DOMRect | null>(null);
+  const prevCoverRectRef = useRef<DOMRect | null>(null);
+  const prevSideOpenRef = useRef<boolean>(player.drawerTab !== 'none');
+  const prevVisibleRef = useRef<boolean>(false);
+  const flipActiveRef = useRef<boolean>(false);
+  const flipTimerRef = useRef<number | null>(null);
+  const flipEndListenerRef = useRef<((e: TransitionEvent) => void) | null>(null);
+  const closeTimerRef = useRef<number | null>(null);
+  const sideTimerRef = useRef<number | null>(null);
+  const topActionsTimerRef = useRef<number | null>(null);
   const { openMenu } = useContextMenu();
 
+  const shouldBeOpen = Boolean(
+    player.drawerOpen && player.work && player.currentTrack,
+  );
+  const [mounted, setMounted] = useState(shouldBeOpen);
+  const [lastWork, setLastWork] = useState<WorkDetail | null>(player.work);
+  const [lastTrack, setLastTrack] = useState<MediaEntry | null>(
+    player.currentTrack,
+  );
+
+  const sideOpen = player.drawerTab !== 'none';
+  const [sideMounted, setSideMounted] = useState(sideOpen);
+  const [lastSideTab, setLastSideTab] = useState<'lyrics' | 'queue'>(
+    player.drawerTab === 'queue' ? 'queue' : 'lyrics',
+  );
+
+  const lyricsTopOpen = player.drawerTab === 'lyrics';
+  const [topActionsMounted, setTopActionsMounted] = useState(lyricsTopOpen);
+
+  const captureRects = useCallback(() => {
+    if (leftColRef.current) {
+      prevLeftRectRef.current = leftColRef.current.getBoundingClientRect();
+    }
+    if (coverFrameRef.current) {
+      prevCoverRectRef.current = coverFrameRef.current.getBoundingClientRect();
+    }
+  }, []);
+
+  const clearFlipStyles = useCallback(() => {
+    if (flipTimerRef.current !== null) {
+      window.clearTimeout(flipTimerRef.current);
+      flipTimerRef.current = null;
+    }
+    if (leftColRef.current && flipEndListenerRef.current) {
+      leftColRef.current.removeEventListener(
+        'transitionend',
+        flipEndListenerRef.current,
+      );
+      flipEndListenerRef.current = null;
+    }
+    if (leftColRef.current) {
+      leftColRef.current.style.transition = '';
+      leftColRef.current.style.transform = '';
+      leftColRef.current.style.willChange = '';
+    }
+    if (coverFrameRef.current) {
+      coverFrameRef.current.style.transition = '';
+      coverFrameRef.current.style.transform = '';
+      coverFrameRef.current.style.transformOrigin = '';
+      coverFrameRef.current.style.willChange = '';
+    }
+    flipActiveRef.current = false;
+  }, []);
+
+  // Cache last valid work/track so graceful exit never blanks out
+  useEffect(() => {
+    if (player.work) setLastWork(player.work);
+    if (player.currentTrack) setLastTrack(player.currentTrack);
+  }, [player.work, player.currentTrack]);
+
+  // Controlled mount/exit lifecycle for full-screen Now Playing sheet
+  useEffect(() => {
+    if (shouldBeOpen) {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+      setMounted(true);
+      return;
+    }
+
+    if (!mounted) return;
+    setOpenPopover(null);
+    setAsmrSubmenuOpen(false);
+
+    if (prefersReducedMotion()) {
+      setMounted(false);
+      return;
+    }
+
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+    }
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null;
+      setMounted(false);
+    }, SHEET_EXIT_MS);
+  }, [shouldBeOpen, mounted]);
+
+  // Controlled mount/exit lifecycle for right panel (lyrics / queue)
+  useEffect(() => {
+    if (player.drawerTab === 'lyrics' || player.drawerTab === 'queue') {
+      setLastSideTab(player.drawerTab);
+      if (sideTimerRef.current !== null) {
+        window.clearTimeout(sideTimerRef.current);
+        sideTimerRef.current = null;
+      }
+      setSideMounted(true);
+      return;
+    }
+
+    if (!sideMounted) return;
+    if (prefersReducedMotion()) {
+      setSideMounted(false);
+      return;
+    }
+
+    if (sideTimerRef.current !== null) {
+      window.clearTimeout(sideTimerRef.current);
+    }
+    sideTimerRef.current = window.setTimeout(() => {
+      sideTimerRef.current = null;
+      setSideMounted(false);
+    }, SIDE_EXIT_MS);
+  }, [player.drawerTab, sideMounted]);
+
+  // Controlled mount/exit lifecycle for top-right lyric action buttons
+  useEffect(() => {
+    if (lyricsTopOpen) {
+      if (topActionsTimerRef.current !== null) {
+        window.clearTimeout(topActionsTimerRef.current);
+        topActionsTimerRef.current = null;
+      }
+      setTopActionsMounted(true);
+      return;
+    }
+
+    if (!topActionsMounted) return;
+    if (prefersReducedMotion()) {
+      setTopActionsMounted(false);
+      return;
+    }
+
+    if (topActionsTimerRef.current !== null) {
+      window.clearTimeout(topActionsTimerRef.current);
+    }
+    topActionsTimerRef.current = window.setTimeout(() => {
+      topActionsTimerRef.current = null;
+      setTopActionsMounted(false);
+    }, TOP_ACTIONS_EXIT_MS);
+  }, [lyricsTopOpen, topActionsMounted]);
+
+  // Cleanup all timers & FLIP listeners on unmount
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+      }
+      if (sideTimerRef.current !== null) {
+        window.clearTimeout(sideTimerRef.current);
+      }
+      if (topActionsTimerRef.current !== null) {
+        window.clearTimeout(topActionsTimerRef.current);
+      }
+      clearFlipStyles();
+    };
+  }, [clearFlipStyles]);
+
+  const reducedMotion = prefersReducedMotion();
+  const activeWork = player.work ?? lastWork;
+  const activeTrack = player.currentTrack ?? lastTrack;
+  const isVisible =
+    (shouldBeOpen || (mounted && !reducedMotion)) &&
+    Boolean(activeWork && activeTrack);
+  const isClosing = !shouldBeOpen && mounted && !reducedMotion;
+  const hasAnyStatusBadgeForRect =
+    player.abLoop.a !== null ||
+    player.abLoop.b !== null ||
+    player.playbackRate !== 1 ||
+    player.sleepTimer.mode !== 'off' ||
+    player.stereoPan !== 0 ||
+    Boolean(activeTrack?.audioFormat);
+
+  // Keep cached rects accurate on resize (and avoid stale transforms mid-flight)
+  useEffect(() => {
+    if (!isVisible) return;
+    const onResize = () => {
+      if (!flipActiveRef.current) captureRects();
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [isVisible, captureRects]);
+
+  // Keep cached rects fresh when track or status badge row height changes
+  useEffect(() => {
+    if (isVisible && !isClosing && !flipActiveRef.current) {
+      captureRects();
+    }
+  }, [activeTrack?.id, hasAnyStatusBadgeForRect, isVisible, isClosing, captureRects]);
+
+  // Pure-GPU FLIP animation when toggling right panel (centering cover & controls)
+  useLayoutEffect(() => {
+    if (!isVisible || isClosing) {
+      clearFlipStyles();
+      prevVisibleRef.current = false;
+      prevSideOpenRef.current = sideOpen;
+      if (!isVisible) {
+        prevLeftRectRef.current = null;
+        prevCoverRectRef.current = null;
+      }
+      return;
+    }
+
+    const leftEl = leftColRef.current;
+    const coverEl = coverFrameRef.current;
+    if (!leftEl || !coverEl) return;
+
+    const wasVisible = prevVisibleRef.current;
+    const prevSideOpen = prevSideOpenRef.current;
+    prevVisibleRef.current = true;
+    prevSideOpenRef.current = sideOpen;
+
+    if (!wasVisible || prevSideOpen === sideOpen) {
+      captureRects();
+      return;
+    }
+
+    // If flipping mid-flight, snapshot current visual rects before clearing styles
+    const fromLeft = flipActiveRef.current
+      ? leftEl.getBoundingClientRect()
+      : prevLeftRectRef.current;
+    const fromCover = flipActiveRef.current
+      ? coverEl.getBoundingClientRect()
+      : prevCoverRectRef.current;
+
+    clearFlipStyles();
+
+    const toLeft = leftEl.getBoundingClientRect();
+    const toCover = coverEl.getBoundingClientRect();
+    prevLeftRectRef.current = toLeft;
+    prevCoverRectRef.current = toCover;
+
+    if (prefersReducedMotion() || !fromLeft || !fromCover) {
+      return;
+    }
+
+    // Translate-only for .np-left so typography stays razor-sharp
+    const leftDx =
+      fromLeft.left + fromLeft.width / 2 - (toLeft.left + toLeft.width / 2);
+    const leftDy =
+      fromLeft.top + fromLeft.height / 2 - (toLeft.top + toLeft.height / 2);
+
+    // Relative transform for .np-cover-frame so it glides & scales without double-translating
+    const coverRelDx =
+      fromCover.left +
+      fromCover.width / 2 -
+      (toCover.left + toCover.width / 2 + leftDx);
+    const coverRelDy =
+      fromCover.top +
+      fromCover.height / 2 -
+      (toCover.top + toCover.height / 2 + leftDy);
+    const scaleX = toCover.width > 0 ? fromCover.width / toCover.width : 1;
+    const scaleY = toCover.height > 0 ? fromCover.height / toCover.height : 1;
+
+    const noDelta =
+      Math.abs(leftDx) < 0.5 &&
+      Math.abs(leftDy) < 0.5 &&
+      Math.abs(coverRelDx) < 0.5 &&
+      Math.abs(coverRelDy) < 0.5 &&
+      Math.abs(scaleX - 1) < 0.005 &&
+      Math.abs(scaleY - 1) < 0.005;
+    if (noDelta) return;
+
+    flipActiveRef.current = true;
+    leftEl.style.transition = 'none';
+    leftEl.style.willChange = 'transform';
+    leftEl.style.transform = `translate3d(${leftDx}px, ${leftDy}px, 0)`;
+
+    coverEl.style.transition = 'none';
+    coverEl.style.transformOrigin = 'center center';
+    coverEl.style.willChange = 'transform';
+    coverEl.style.transform = `translate3d(${coverRelDx}px, ${coverRelDy}px, 0) scale(${scaleX}, ${scaleY})`;
+
+    // Force reflow so inverse transforms commit before animating to identity
+    void leftEl.offsetWidth;
+
+    leftEl.style.transition = `transform ${FLIP_DURATION_MS}ms var(--ease-sheet)`;
+    leftEl.style.transform = 'translate3d(0, 0, 0)';
+
+    coverEl.style.transition = `transform ${FLIP_DURATION_MS}ms var(--ease-sheet)`;
+    coverEl.style.transform = 'translate3d(0, 0, 0) scale(1)';
+
+    const finish = () => {
+      clearFlipStyles();
+      captureRects();
+    };
+
+    const onEnd = (e: TransitionEvent) => {
+      if (e.target === leftEl && e.propertyName === 'transform') {
+        finish();
+      }
+    };
+    flipEndListenerRef.current = onEnd;
+    leftEl.addEventListener('transitionend', onEnd);
+    flipTimerRef.current = window.setTimeout(finish, FLIP_FALLBACK_MS);
+  }, [sideOpen, isVisible, isClosing, clearFlipStyles, captureRects]);
+
   const availableSubtitles = useMemo(() => {
-    if (!player.work) return [];
-    return player.work.files.filter((f) => !f.isDir && f.kind === 'subtitle');
-  }, [player.work]);
+    if (!activeWork) return [];
+    return activeWork.files.filter((f) => !f.isDir && f.kind === 'subtitle');
+  }, [activeWork]);
 
   // Compute stable active cue index so depth-of-field blur never flickers between lines
   const activeCueIndex = useMemo(() => {
@@ -115,9 +438,9 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
     }
   }, [activeCueIndex, player.drawerOpen, player.drawerTab]);
 
-  if (!player.drawerOpen || !player.work || !player.currentTrack) return null;
+  if (!isVisible || !activeWork || !activeTrack) return null;
 
-  const isFavorite = player.work.userRating >= 5;
+  const isFavorite = activeWork.userRating >= 5;
   const progressPct =
     player.duration > 0
       ? Math.min(100, Math.max(0, (player.currentTime / player.duration) * 100))
@@ -191,14 +514,26 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
     player.playbackRate !== 1 ||
     sleepActive ||
     player.stereoPan !== 0 ||
-    Boolean(player.currentTrack.audioFormat);
+    Boolean(activeTrack.audioFormat);
 
-  const sideOpen = player.drawerTab !== 'none';
+  const renderSidePanel = sideOpen || (sideMounted && !reducedMotion);
+  const isSideExiting = !sideOpen && sideMounted && !reducedMotion;
+  const activeSideTab =
+    sideOpen && player.drawerTab !== 'none' ? player.drawerTab : lastSideTab;
+  const renderTopActions = lyricsTopOpen || (topActionsMounted && !reducedMotion);
+  const isTopActionsExiting = !lyricsTopOpen && topActionsMounted && !reducedMotion;
 
   return (
     <section
-      className="np-sheet"
+      ref={sheetRef}
+      className={`np-sheet ${isClosing ? 'is-closing' : ''}`}
       aria-label="全屏沉浸播放与同步歌词"
+      aria-hidden={isClosing}
+      onAnimationEnd={(e) => {
+        if (e.target === sheetRef.current && !isClosing && !flipActiveRef.current) {
+          captureRects();
+        }
+      }}
       onClick={() => {
         if (openPopover || asmrSubmenuOpen) {
           setOpenPopover(null);
@@ -207,14 +542,17 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
       }}
     >
       {/* Vivid blurred artwork backdrop matching Screenshot 1 */}
-      {player.work.coverUrl && (
+      {activeWork.coverUrl && (
         <div
           className="np-ambient-bg"
-          style={{ backgroundImage: `url(${player.work.coverUrl})` }}
+          style={{ backgroundImage: `url(${activeWork.coverUrl})` }}
           aria-hidden="true"
         />
       )}
       <div className="np-ambient-scrim" aria-hidden="true" />
+
+      {/* Drag region between back button and window controls */}
+      <div className="np-drag-region" data-tauri-drag-region aria-hidden="true" />
 
       {/* Top-left circular Liquid Glass Back button */}
       <button
@@ -232,9 +570,11 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
       </button>
 
       {/* Top-right stacked circular Liquid Glass buttons (shown when Lyrics panel is open) */}
-      {player.drawerTab === 'lyrics' && (
+      {renderTopActions && (
         <div
-          className="np-right-top-actions"
+          className={`np-right-top-actions ${
+            isTopActionsExiting ? 'is-exiting' : ''
+          }`}
           onClick={(e) => e.stopPropagation()}
         >
           <div className="popover-wrap">
@@ -289,14 +629,14 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
                   </button>
                 ))}
 
-                {player.currentTrack.mountedSubtitleName && (
+                {activeTrack.mountedSubtitleName && (
                   <>
                     <div className="mini-popover-divider" />
                     <div className="np-mounted-row">
                       <span
-                        title={player.currentTrack.mountedSubtitlePath || ''}
+                        title={activeTrack.mountedSubtitlePath || ''}
                       >
-                        已挂载：{player.currentTrack.mountedSubtitleName}
+                        已挂载：{activeTrack.mountedSubtitleName}
                       </span>
                       <button
                         type="button"
@@ -403,8 +743,9 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
       {/* Main Stage (2-column when Lyrics/Queue open, centered when closed) */}
       <div className={`np-layout ${sideOpen ? '' : 'centered'}`}>
         {/* LEFT COLUMN: Cover, Metadata, Scrubber, Transport, Volume, Bottom-Left ASMR Controls */}
-        <div className="np-left">
+        <div ref={leftColRef} className="np-left">
           <div
+            ref={coverFrameRef}
             className="np-cover-frame"
             role="button"
             tabIndex={0}
@@ -417,16 +758,16 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
               }
             }}
           >
-            {player.work.coverUrl ? (
+            {activeWork.coverUrl ? (
               <img
-                src={player.work.coverUrl}
-                alt={player.work.title}
+                src={activeWork.coverUrl}
+                alt={activeWork.title}
                 className="work-cover-img"
               />
             ) : (
               <div className="np-cover-placeholder">
                 <Music size={48} />
-                <span>{player.work.workCode || 'LOCAL AUDIO'}</span>
+                <span>{activeWork.workCode || 'LOCAL AUDIO'}</span>
               </div>
             )}
           </div>
@@ -434,13 +775,13 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
           {/* Title & CV + Favorite Star & More */}
           <div className="np-meta-row">
             <div className="np-meta-text">
-              <h2 className="np-track-title" title={player.currentTrack.name}>
-                {player.currentTrack.name}
+              <h2 className="np-track-title" title={activeTrack.name}>
+                {activeTrack.name}
               </h2>
-              <div className="np-track-artist" title={player.work.title}>
-                {player.work.cvs.length > 0
-                  ? `${player.work.cvs.join(' / ')} · ${player.work.title}`
-                  : player.work.title}
+              <div className="np-track-artist" title={activeWork.title}>
+                {activeWork.cvs.length > 0
+                  ? `${activeWork.cvs.join(' / ')} · ${activeWork.title}`
+                  : activeWork.title}
               </div>
             </div>
 
@@ -858,21 +1199,21 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
                   }
                 }}
               >
-                {player.currentTrack.audioFormat && (
+                {activeTrack.audioFormat && (
                   <span className="np-micro-chip">
-                    {player.currentTrack.audioFormat}
-                    {player.currentTrack.sampleRate
-                      ? ` ${(player.currentTrack.sampleRate / 1000).toFixed(0)}k`
+                    {activeTrack.audioFormat}
+                    {activeTrack.sampleRate
+                      ? ` ${(activeTrack.sampleRate / 1000).toFixed(0)}k`
                       : ''}
                   </span>
                 )}
-                {player.currentTrack.archivePath && (
+                {activeTrack.archivePath && (
                   <span className="np-micro-chip">
                     <Archive size={10} />
                     直读
                   </span>
                 )}
-                {player.currentTrack.remoteWorkCode && (
+                {activeTrack.remoteWorkCode && (
                   <span className="np-micro-chip">Play 云端</span>
                 )}
                 {player.playbackRate !== 1 && (
@@ -901,10 +1242,10 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
           )}
         </div>
 
-        {/* RIGHT COLUMN: Depth-of-Field Lyrics / Queue (hidden when drawerTab === 'none') */}
-        {sideOpen && (
-          <div className="np-right">
-            {player.drawerTab === 'lyrics' ? (
+        {/* RIGHT COLUMN: Depth-of-Field Lyrics / Queue (exits out of grid flow via CSS) */}
+        {renderSidePanel && (
+          <div className={`np-right ${isSideExiting ? 'is-exiting' : ''}`}>
+            {activeSideTab === 'lyrics' ? (
               <div className="np-lyrics-scroll">
                 {!player.subtitle || player.subtitle.cues.length === 0 ? (
                   <div className="np-empty-lyrics">
@@ -1018,9 +1359,12 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
           title={player.drawerTab === 'lyrics' ? '关闭同步字幕' : '显示同步字幕'}
           aria-label={player.drawerTab === 'lyrics' ? '关闭同步字幕' : '显示同步字幕'}
           aria-pressed={player.drawerTab === 'lyrics'}
-          onClick={() =>
-            player.setDrawerTab(player.drawerTab === 'lyrics' ? 'none' : 'lyrics')
-          }
+          onClick={() => {
+            if (!flipActiveRef.current) captureRects();
+            player.setDrawerTab(
+              player.drawerTab === 'lyrics' ? 'none' : 'lyrics',
+            );
+          }}
         >
           <MessageSquareQuote size={18} />
         </button>
@@ -1033,9 +1377,12 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
           title={player.drawerTab === 'queue' ? '关闭播放队列' : '显示播放队列'}
           aria-label={player.drawerTab === 'queue' ? '关闭播放队列' : '显示播放队列'}
           aria-pressed={player.drawerTab === 'queue'}
-          onClick={() =>
-            player.setDrawerTab(player.drawerTab === 'queue' ? 'none' : 'queue')
-          }
+          onClick={() => {
+            if (!flipActiveRef.current) captureRects();
+            player.setDrawerTab(
+              player.drawerTab === 'queue' ? 'none' : 'queue',
+            );
+          }}
         >
           <ListMusic size={18} />
         </button>

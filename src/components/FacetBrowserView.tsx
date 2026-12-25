@@ -23,10 +23,10 @@ export function FacetBrowserView({
 
   const meta =
     facetType === 'cv'
-      ? { title: '声优 (CV) 索引', icon: <Mic size={18} />, empty: '尚未索引到声优信息，扫描并刮削 DLsite 作品后将自动归类。' }
+      ? { title: '声优 (CV) 索引', icon: <Mic size={18} />, empty: '尚未索引到声优信息，扫描并获取 DLsite 资料后将自动归类。' }
       : facetType === 'circle'
-        ? { title: '社团 / 制作方索引', icon: <Building2 size={18} />, empty: '暂无社团信息，可在作品元数据中手动编辑或从 DLsite 刮削。' }
-        : { title: '标签分类索引', icon: <Tag size={18} />, empty: '暂无标签信息，可通过 DLsite 刮削或手动添加自定义标签。' };
+        ? { title: '社团 / 制作方索引', icon: <Building2 size={18} />, empty: '暂无社团信息，可在作品元数据中手动编辑或获取 DLsite 资料。' }
+        : { title: '标签分类索引', icon: <Tag size={18} />, empty: '暂无标签信息，可通过获取 DLsite 资料或手动添加自定义标签。' };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>

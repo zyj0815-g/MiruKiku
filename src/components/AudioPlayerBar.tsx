@@ -34,7 +34,7 @@ export function AudioPlayerBar({ onIdlePlay }: AudioPlayerBarProps) {
   const [moreOpen, setMoreOpen] = useState(false);
 
   useEffect(() => {
-    setMoreOpen(false);
+    if (player.drawerOpen) setMoreOpen(false);
   }, [player.drawerOpen]);
 
   useEffect(() => {
@@ -46,9 +46,6 @@ export function AudioPlayerBar({ onIdlePlay }: AudioPlayerBarProps) {
     return () => window.removeEventListener('keydown', onKey);
   }, [moreOpen]);
 
-  // Hide mini-player capsule completely when Full-Screen Now Playing is open (Screenshot 1)
-  if (player.drawerOpen) return null;
-
   const hasTrack = Boolean(player.currentTrack && player.work);
   const progressPct =
     hasTrack && player.duration > 0
@@ -59,7 +56,11 @@ export function AudioPlayerBar({ onIdlePlay }: AudioPlayerBarProps) {
   const sleepActive = player.sleepTimer.mode !== 'off';
 
   return (
-    <div className="mini-capsule-host">
+    <div
+      className={`mini-capsule-host ${player.drawerOpen ? 'is-hidden' : ''}`}
+      aria-hidden={player.drawerOpen}
+      inert={player.drawerOpen}
+    >
       {/* Live single-line floating synced lyric ticker when minimized */}
       {hasTrack && player.showFloatingLyric && player.activeCue?.text && (
         <button

@@ -1,7 +1,7 @@
 {
   "name": "mirukiku",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "MiruKiku (見聴) — DLsite & Local Media Archive Desktop Player",
   "type": "module",
   "scripts": {

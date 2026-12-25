@@ -8,6 +8,7 @@ import type {
   Collection,
   DlsiteAccountStatus,
   DlsitePlayTreeResponse,
+  DlsitePurchasedWork,
   DlsitePurchaseListResponse,
   DlsitePurchaseQuery,
   DlsiteSyncReport,
@@ -16,6 +17,7 @@ import type {
   GlobalHotkeySyncResult,
   LibraryRoot,
   LibraryStats,
+  MetadataFetchProgress,
   MountedSubtitle,
   ParsedSubtitle,
   ScanReport,
@@ -198,6 +200,29 @@ export const api = {
 
   batchScrapeUnscraped: () =>
     callBackend<BatchScrapeReport>('batch_scrape_unscraped'),
+
+  getMetadataFetchProgress: () =>
+    callBackend<MetadataFetchProgress>('get_metadata_fetch_progress'),
+
+  startMetadataFetchQueue: (forceManual = true) =>
+    callBackend<MetadataFetchProgress>('start_metadata_fetch_queue', {
+      forceManual,
+    }),
+
+  cancelMetadataFetchQueue: () =>
+    callBackend<MetadataFetchProgress>('cancel_metadata_fetch_queue'),
+
+  scrapeDlsitePurchaseMetadata: (workCode: string) =>
+    callBackend<ScrapeResult>('scrape_dlsite_purchase_metadata', { workCode }),
+
+  updateWorkTitle: (workId: number, title: string | null) =>
+    callBackend<WorkDetail>('update_work_title', { workId, title }),
+
+  updateDlsitePurchaseTitle: (workCode: string, title: string | null) =>
+    callBackend<DlsitePurchasedWork>('update_dlsite_purchase_title', {
+      workCode,
+      title,
+    }),
 
   getSubtitleCues: (fileId: number) =>
     callBackend<ParsedSubtitle>('get_subtitle_cues', { fileId }),

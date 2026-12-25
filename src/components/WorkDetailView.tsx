@@ -19,10 +19,13 @@ import {
   Gamepad2,
   Image as ImageIcon,
   Music,
+  Pencil,
   Play,
   Rocket,
+  RotateCcw,
   Star,
   Trash2,
+  X,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import {
@@ -112,6 +115,9 @@ export function WorkDetailView({
   );
   const [collectionMenuOpen, setCollectionMenuOpen] = useState(false);
   const [scraping, setScraping] = useState(false);
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState(work.title);
+  const [savingTitle, setSavingTitle] = useState(false);
   const [notesDraft, setNotesDraft] = useState(work.notes);
   const [savingNotes, setSavingNotes] = useState(false);
   const { openMenu } = useContextMenu();
@@ -224,6 +230,50 @@ export function WorkDetailView({
     }
     if (work.workType === 'game') {
       handleLaunchGame(work.launchTarget || undefined);
+    }
+  };
+
+  const startEditTitle = () => {
+    setTitleDraft(work.title);
+    setEditingTitle(true);
+  };
+
+  const handleSaveTitle = async () => {
+    const trimmed = titleDraft.trim();
+    if (!trimmed) {
+      onToast('标题不能为空', 'error');
+      return;
+    }
+    if (trimmed === work.title) {
+      setEditingTitle(false);
+      return;
+    }
+    setSavingTitle(true);
+    try {
+      const updated = await api.updateWorkTitle(work.id, trimmed);
+      onWorkUpdated(updated);
+      await onRefreshWork();
+      setEditingTitle(false);
+      onToast('已更新标题并锁定（后续自动获取不会覆盖）', 'success');
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : String(e), 'error');
+    } finally {
+      setSavingTitle(false);
+    }
+  };
+
+  const handleRestoreTitle = async () => {
+    setSavingTitle(true);
+    try {
+      const updated = await api.updateWorkTitle(work.id, null);
+      onWorkUpdated(updated);
+      await onRefreshWork();
+      setEditingTitle(false);
+      onToast('已恢复原标题', 'success');
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : String(e), 'error');
+    } finally {
+      setSavingTitle(false);
     }
   };
 
@@ -721,7 +771,7 @@ export function WorkDetailView({
             onClick={handleScrape}
           >
             <CloudDownload size={14} />
-            {scraping ? '刮削中...' : '抓取 DLsite 元数据'}
+            {scraping ? '获取中...' : '获取 DLsite 资料'}
           </button>
           <button
             id="btn-edit-metadata"
@@ -758,7 +808,7 @@ export function WorkDetailView({
                 <div className="work-cover-placeholder-code">
                   {work.workCode || 'LOCAL'}
                 </div>
-                <div>暂无封面，可刮削或在文件树中指定图片</div>
+                <div>暂无封面，可获取 DLsite 资料或在文件树中指定图片</div>
               </div>
             )}
           </div>
@@ -815,7 +865,87 @@ export function WorkDetailView({
             )}
           </div>
 
-          <h1 className="detail-title">{work.title}</h1>
+          {editingTitle ? (
+            <form
+              className="detail-title-inline-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleSaveTitle();
+              }}
+            >
+              <input
+                type="text"
+                className="text-input detail-title-input"
+                value={titleDraft}
+                disabled={savingTitle}
+                autoFocus
+                aria-label="编辑作品标题"
+                onChange={(e) => setTitleDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setEditingTitle(false);
+                    setTitleDraft(work.title);
+                  }
+                }}
+              />
+              <button
+                type="submit"
+                className="btn btn-primary btn-sm"
+                disabled={savingTitle || !titleDraft.trim()}
+              >
+                <Check size={13} />
+                保存
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={savingTitle}
+                onClick={() => {
+                  setEditingTitle(false);
+                  setTitleDraft(work.title);
+                }}
+              >
+                <X size={13} />
+                取消
+              </button>
+            </form>
+          ) : (
+            <div className="detail-title-row">
+              <h1 className="detail-title">{work.title}</h1>
+              <button
+                type="button"
+                className="detail-title-edit-btn"
+                title="编辑标题"
+                aria-label="编辑标题"
+                onClick={startEditTitle}
+              >
+                <Pencil size={14} />
+              </button>
+            </div>
+          )}
+
+          {(work.titleLocked ||
+            (work.originalTitle && work.originalTitle !== work.title)) && (
+            <div className="detail-original-title-row">
+              <span>
+                {work.originalTitle && work.originalTitle !== work.title
+                  ? `原标题：${work.originalTitle}`
+                  : '已自定义标题（已锁定）'}
+              </span>
+              {work.titleLocked && (
+                <button
+                  type="button"
+                  className="detail-restore-title-btn"
+                  disabled={savingTitle}
+                  onClick={() => void handleRestoreTitle()}
+                >
+                  <RotateCcw size={12} />
+                  恢复原标题
+                </button>
+              )}
+            </div>
+          )}
 
           <div className="detail-meta-grid">
             {work.circleName && (

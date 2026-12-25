@@ -62,6 +62,7 @@ export interface WorkSummary {
   lastTrackId: number | null;
   lastPositionSec: number;
   metadataScraped: boolean;
+  titleLocked?: boolean;
   createdAt: string;
   updatedAt: string;
   cvs: string[];
@@ -205,6 +206,7 @@ export interface WorkMetadataPatch {
 }
 
 export type ProxyMode = 'system' | 'direct' | 'custom';
+export type GlassMode = 'standard' | 'enhanced' | 'off';
 
 export interface AppSettings {
   dlsiteLocale: 'zh_CN' | 'zh_TW' | 'ja_JP' | 'en_US';
@@ -213,12 +215,26 @@ export interface AppSettings {
   scrapeDelayMs: number;
   cacheMaxMb: number;
   theme: 'system' | 'dark' | 'light';
+  glassMode?: GlassMode;
   accentColor: string;
   autoScrapeOnScan: boolean;
   downloadDir: string;
   shortcuts?: Record<string, string>;
   globalHotkeysEnabled?: boolean;
   globalHotkeys?: Record<string, string>;
+}
+
+export interface MetadataFetchProgress {
+  running: boolean;
+  cancelled: boolean;
+  total: number;
+  completed: number;
+  succeeded: number;
+  failed: number;
+  currentCode: string | null;
+  currentTitle: string | null;
+  unfetchedRemaining: number;
+  totalEligible: number;
 }
 
 export interface TaskbarPlaybackState {
@@ -285,6 +301,14 @@ export interface DlsiteAccountStatus {
 export interface DlsitePurchasedWork {
   workCode: string;
   title: string;
+  originalTitle?: string | null;
+  titleLocked?: boolean;
+  metadataFetched?: boolean;
+  description?: string | null;
+  dlsiteRating?: number | null;
+  dlsiteReviewCount?: number;
+  illustrators?: string[];
+  scenarios?: string[];
   workType: WorkType;
   dlsiteWorkType: string | null;
   circleName: string | null;

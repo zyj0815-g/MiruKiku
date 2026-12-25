@@ -7,10 +7,11 @@ use crate::dlsite_play::{
 };
 use crate::models::{
     AppSettings, BatchMountSubtitleReport, BatchScrapeReport, Collection, DlsiteAccountStatus,
-    DlsitePlayTreeResponse, DlsitePurchaseListResponse, DlsitePurchaseQuery, DlsiteSyncReport,
-    DownloadTaskState, FacetItem, LibraryRoot, LibraryStats, MediaServerInfo, MountedSubtitle,
-    ParsedSubtitle, ScanReport, ScrapeResult, StoredCookie, TextPreview, TrackMatchInput,
-    WorkDetail, WorkListResponse, WorkMetadataPatch, WorkQuery,
+    DlsitePlayTreeResponse, DlsitePurchaseListResponse, DlsitePurchaseQuery, DlsitePurchasedWork,
+    DlsiteSyncReport, DownloadTaskState, FacetItem, LibraryRoot, LibraryStats, MediaServerInfo,
+    MetadataFetchProgress, MountedSubtitle, ParsedSubtitle, ScanReport, ScrapeResult,
+    StoredCookie, TextPreview, TrackMatchInput, WorkDetail, WorkListResponse, WorkMetadataPatch,
+    WorkQuery,
 };
 use crate::scanner::scan_library_root;
 use crate::subtitle::{decode_text_auto, normalize_stem_for_match, parse_subtitle};
@@ -20,8 +21,10 @@ use regex::Regex;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+use tauri::Emitter;
 use walkdir::WalkDir;
 
 pub struct AppService {
@@ -33,6 +36,10 @@ pub struct AppService {
     pub media_token: String,
     pub play_cache: Arc<DlsitePlayCache>,
     pub download_manager: Arc<DownloadManager>,
+    fetch_running: AtomicBool,
+    fetch_cancel: AtomicBool,
+    fetch_progress: Mutex<MetadataFetchProgress>,
+    app_handle: Mutex<Option<tauri::AppHandle>>,
 }
 
 impl AppService {
@@ -64,6 +71,10 @@ impl AppService {
             media_token,
             play_cache: Arc::new(DlsitePlayCache::new()),
             download_manager: Arc::new(DownloadManager::new()),
+            fetch_running: AtomicBool::new(false),
+            fetch_cancel: AtomicBool::new(false),
+            fetch_progress: Mutex::new(MetadataFetchProgress::default()),
+            app_handle: Mutex::new(None),
         })
     }
 
@@ -87,7 +98,17 @@ impl AppService {
             media_token,
             play_cache,
             download_manager: Arc::new(DownloadManager::new()),
+            fetch_running: AtomicBool::new(false),
+            fetch_cancel: AtomicBool::new(false),
+            fetch_progress: Mutex::new(MetadataFetchProgress::default()),
+            app_handle: Mutex::new(None),
         })
+    }
+
+    pub fn set_app_handle(&self, handle: tauri::AppHandle) {
+        if let Ok(mut guard) = self.app_handle.lock() {
+            *guard = Some(handle);
+        }
     }
 
     pub fn media_server_info(&self) -> MediaServerInfo {
@@ -145,6 +166,24 @@ impl AppService {
     ) -> Result<WorkDetail> {
         self.db.update_work_metadata(work_id, &patch)?;
         self.get_work_detail(work_id)
+    }
+
+    pub fn update_work_title(
+        &self,
+        work_id: i64,
+        title: Option<String>,
+    ) -> Result<WorkDetail> {
+        self.db.update_work_title(work_id, title.as_deref())?;
+        self.get_work_detail(work_id)
+    }
+
+    pub fn update_dlsite_purchase_title(
+        &self,
+        work_code: String,
+        title: Option<String>,
+    ) -> Result<DlsitePurchasedWork> {
+        self.db
+            .update_dlsite_purchase_title(&work_code, title.as_deref())
     }
 
     pub fn set_work_cover_from_file(&self, work_id: i64, image_path: String) -> Result<WorkDetail> {
@@ -208,11 +247,12 @@ impl AppService {
         match fetch_dlsite_metadata(&code, &settings, &self.covers_dir).await {
             Ok(meta) => {
                 self.db.apply_scraped_metadata(work_id, &meta)?;
+                let _ = self.db.apply_scraped_purchase_metadata(&code, &meta);
                 Ok(ScrapeResult {
                     work_id,
                     work_code: code,
                     success: true,
-                    message: format!("成功刮削：{}", meta.title),
+                    message: format!("已获取 DLsite 资料：{}", meta.title),
                 })
             }
             Err(e) => Ok(ScrapeResult {
@@ -222,6 +262,258 @@ impl AppService {
                 message: e.to_string(),
             }),
         }
+    }
+
+    pub async fn scrape_dlsite_purchase_metadata(&self, work_code: String) -> Result<ScrapeResult> {
+        let code = work_code.trim().to_uppercase();
+        if code.is_empty() {
+            return Err(anyhow!("作品编号不能为空。"));
+        }
+        let settings = self.db.get_settings()?;
+        match fetch_dlsite_metadata(&code, &settings, &self.covers_dir).await {
+            Ok(meta) => {
+                self.db.apply_scraped_purchase_metadata(&code, &meta)?;
+                if let Some(local_id) = self.db.find_local_work_id_by_code(&code)? {
+                    let _ = self.db.apply_scraped_metadata(local_id, &meta);
+                }
+                Ok(ScrapeResult {
+                    work_id: 0,
+                    work_code: code,
+                    success: true,
+                    message: format!("已获取 DLsite 资料：{}", meta.title),
+                })
+            }
+            Err(e) => Ok(ScrapeResult {
+                work_id: 0,
+                work_code: code,
+                success: false,
+                message: e.to_string(),
+            }),
+        }
+    }
+
+    fn emit_fetch_progress(
+        &self,
+        app_override: Option<&tauri::AppHandle>,
+        progress: &MetadataFetchProgress,
+    ) {
+        if let Some(handle) = app_override {
+            let _ = handle.emit("metadata:fetch-progress", progress);
+            return;
+        }
+        if let Ok(guard) = self.app_handle.lock() {
+            if let Some(handle) = guard.as_ref() {
+                let _ = handle.emit("metadata:fetch-progress", progress);
+            }
+        }
+    }
+
+    pub fn get_metadata_fetch_progress(&self) -> Result<MetadataFetchProgress> {
+        if !self.fetch_running.load(Ordering::SeqCst) {
+            let (unfetched_remaining, total_eligible) = self.db.get_metadata_fetch_counts()?;
+            let mut guard = self.fetch_progress.lock().unwrap();
+            guard.running = false;
+            guard.unfetched_remaining = unfetched_remaining;
+            guard.total_eligible = total_eligible;
+            return Ok(guard.clone());
+        }
+        Ok(self.fetch_progress.lock().unwrap().clone())
+    }
+
+    pub fn cancel_metadata_fetch_queue(&self) -> Result<MetadataFetchProgress> {
+        if self.fetch_running.load(Ordering::SeqCst) {
+            self.fetch_cancel.store(true, Ordering::SeqCst);
+            let mut guard = self.fetch_progress.lock().unwrap();
+            guard.cancelled = true;
+            let snapshot = guard.clone();
+            drop(guard);
+            self.emit_fetch_progress(None, &snapshot);
+            return Ok(snapshot);
+        }
+        self.get_metadata_fetch_progress()
+    }
+
+    pub fn start_metadata_fetch_queue(
+        self: &Arc<Self>,
+        app_handle: Option<tauri::AppHandle>,
+        force_manual: bool,
+    ) -> Result<MetadataFetchProgress> {
+        let settings = self.db.get_settings()?;
+        if !force_manual && !settings.auto_scrape_on_scan {
+            return self.get_metadata_fetch_progress();
+        }
+        if self
+            .fetch_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Ok(self.fetch_progress.lock().unwrap().clone());
+        }
+
+        let targets_res = (|| -> Result<_> {
+            let targets = self.db.list_unfetched_metadata_targets()?;
+            let counts = self.db.get_metadata_fetch_counts()?;
+            Ok((targets, counts))
+        })();
+
+        let (targets, (unfetched_remaining, total_eligible)) = match targets_res {
+            Ok(v) => v,
+            Err(e) => {
+                self.fetch_running.store(false, Ordering::SeqCst);
+                return Err(e);
+            }
+        };
+
+        if targets.is_empty() {
+            self.fetch_cancel.store(false, Ordering::SeqCst);
+            self.fetch_running.store(false, Ordering::SeqCst);
+            let snapshot = MetadataFetchProgress {
+                running: false,
+                cancelled: false,
+                total: 0,
+                completed: 0,
+                succeeded: 0,
+                failed: 0,
+                current_code: None,
+                current_title: None,
+                unfetched_remaining: 0,
+                total_eligible,
+            };
+            *self.fetch_progress.lock().unwrap() = snapshot.clone();
+            return Ok(snapshot);
+        }
+
+        self.fetch_cancel.store(false, Ordering::SeqCst);
+        let initial = MetadataFetchProgress {
+            running: true,
+            cancelled: false,
+            total: targets.len(),
+            completed: 0,
+            succeeded: 0,
+            failed: 0,
+            current_code: Some(targets[0].work_code.clone()),
+            current_title: Some(targets[0].title.clone()),
+            unfetched_remaining,
+            total_eligible,
+        };
+        *self.fetch_progress.lock().unwrap() = initial.clone();
+        self.emit_fetch_progress(app_handle.as_ref(), &initial);
+
+        let svc = self.clone();
+        let app_bg = app_handle;
+        tauri::async_runtime::spawn(async move {
+            let mut completed = 0usize;
+            let mut succeeded = 0usize;
+            let mut failed = 0usize;
+            let total = targets.len();
+
+            for (idx, target) in targets.into_iter().enumerate() {
+                if svc.fetch_cancel.load(Ordering::SeqCst) {
+                    break;
+                }
+                if idx > 0 {
+                    let delay_ms = svc
+                        .db
+                        .get_settings()
+                        .map(|s| s.scrape_delay_ms.max(200))
+                        .unwrap_or(800);
+                    let mut slept = 0u64;
+                    while slept < delay_ms {
+                        if svc.fetch_cancel.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let slice = (delay_ms - slept).min(100);
+                        tokio::time::sleep(Duration::from_millis(slice)).await;
+                        slept += slice;
+                    }
+                    if svc.fetch_cancel.load(Ordering::SeqCst) {
+                        break;
+                    }
+                }
+
+                let (cur_rem, cur_elig) = svc
+                    .db
+                    .get_metadata_fetch_counts()
+                    .unwrap_or((total.saturating_sub(completed), total_eligible));
+                let cur_progress = MetadataFetchProgress {
+                    running: true,
+                    cancelled: false,
+                    total,
+                    completed,
+                    succeeded,
+                    failed,
+                    current_code: Some(target.work_code.clone()),
+                    current_title: Some(target.title.clone()),
+                    unfetched_remaining: cur_rem,
+                    total_eligible: cur_elig,
+                };
+                *svc.fetch_progress.lock().unwrap() = cur_progress.clone();
+                svc.emit_fetch_progress(app_bg.as_ref(), &cur_progress);
+
+                let ok = if let Some(work_id) = target.local_work_id {
+                    svc.scrape_work_metadata(work_id, Some(target.work_code.clone()))
+                        .await
+                        .map(|r| r.success)
+                        .unwrap_or(false)
+                } else {
+                    svc.scrape_dlsite_purchase_metadata(target.work_code.clone())
+                        .await
+                        .map(|r| r.success)
+                        .unwrap_or(false)
+                };
+
+                completed += 1;
+                if ok {
+                    succeeded += 1;
+                } else {
+                    failed += 1;
+                }
+
+                let (rem, elig) = svc
+                    .db
+                    .get_metadata_fetch_counts()
+                    .unwrap_or((total.saturating_sub(completed), total_eligible));
+                let step_progress = MetadataFetchProgress {
+                    running: true,
+                    cancelled: svc.fetch_cancel.load(Ordering::SeqCst),
+                    total,
+                    completed,
+                    succeeded,
+                    failed,
+                    current_code: Some(target.work_code),
+                    current_title: Some(target.title),
+                    unfetched_remaining: rem,
+                    total_eligible: elig,
+                };
+                *svc.fetch_progress.lock().unwrap() = step_progress.clone();
+                svc.emit_fetch_progress(app_bg.as_ref(), &step_progress);
+            }
+
+            let was_cancelled = svc.fetch_cancel.load(Ordering::SeqCst);
+            svc.fetch_running.store(false, Ordering::SeqCst);
+            svc.fetch_cancel.store(false, Ordering::SeqCst);
+
+            let (rem, elig) = svc
+                .db
+                .get_metadata_fetch_counts()
+                .unwrap_or((0, total_eligible));
+            let final_progress = MetadataFetchProgress {
+                running: false,
+                cancelled: was_cancelled,
+                total,
+                completed,
+                succeeded,
+                failed,
+                current_code: None,
+                current_title: None,
+                unfetched_remaining: rem,
+                total_eligible: elig,
+            };
+            *svc.fetch_progress.lock().unwrap() = final_progress.clone();
+            svc.emit_fetch_progress(app_bg.as_ref(), &final_progress);
+        });
+
+        Ok(initial)
     }
 
     pub async fn batch_scrape_unscraped(&self) -> Result<BatchScrapeReport> {
@@ -439,7 +731,7 @@ impl AppService {
         Ok(())
     }
 
-    pub async fn dlsite_sync_purchases(&self) -> Result<DlsiteSyncReport> {
+    pub async fn dlsite_sync_purchases(self: &Arc<Self>) -> Result<DlsiteSyncReport> {
         let session = self
             .db
             .get_dlsite_session()?
@@ -457,6 +749,7 @@ impl AppService {
             limit: Some(1),
             ..Default::default()
         })?;
+        let _ = self.start_metadata_fetch_queue(None, false);
         Ok(DlsiteSyncReport {
             total_sales,
             synced_works,
@@ -687,6 +980,7 @@ impl AppService {
                     {
                         emit(&st);
                     }
+                    let _ = svc.start_metadata_fetch_queue(None, false);
                 }
                 Err(e) => {
                     let is_cancelled = e.to_string().contains("已取消");
