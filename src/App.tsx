@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, isTauriRuntime, listenTauriEvent } from './api/bridge';
+import { getTrackKey } from './utils/trackKey';
 import { AudioPlayerBar } from './components/AudioPlayerBar';
 import {
   ComicReaderModal,
@@ -131,6 +132,7 @@ function isWorksNav(nav: NavSection): boolean {
 
 function MiruKikuWorkspace() {
   const player = useAudioPlayer();
+  const playingTrackKey = getTrackKey(player.currentTrack);
   const { openMenu } = useContextMenu();
 
   // Navigation & Filters — default landing view is Home ("主页")
@@ -685,14 +687,14 @@ function MiruKikuWorkspace() {
   }, [selectedWorkId, refreshSelectedWork, nav.type, refreshWorks]);
 
   useEffect(() => {
-    if (player.currentTrack) {
+    if (playingTrackKey) {
       const id = window.setTimeout(() => {
         void refreshWorks();
         bumpHome();
       }, 450);
       return () => window.clearTimeout(id);
     }
-  }, [player.currentTrack?.id, refreshWorks, bumpHome]);
+  }, [playingTrackKey, refreshWorks, bumpHome]);
 
   const handleOpenWork = useCallback((work: WorkSummary) => {
     if (work.isCloudOnly && work.workCode) {
@@ -1165,13 +1167,13 @@ function MiruKikuWorkspace() {
   const lastTaskbarSyncRef = useRef<{
     hasTrack: boolean;
     isPlaying: boolean;
-    trackId: number | null;
+    trackKey: string | null;
     sentAt: number;
     ratio: number;
   }>({
     hasTrack: false,
     isPlaying: false,
-    trackId: null,
+    trackKey: null,
     sentAt: 0,
     ratio: 0,
   });
@@ -1184,18 +1186,18 @@ function MiruKikuWorkspace() {
         : 0;
     const now = Date.now();
     const prev = lastTaskbarSyncRef.current;
-    const trackId = player.currentTrack?.id ?? null;
+    const trackKey = getTrackKey(player.currentTrack);
     const stateChanged =
       prev.hasTrack !== hasTrack ||
       prev.isPlaying !== player.isPlaying ||
-      prev.trackId !== trackId;
+      prev.trackKey !== trackKey;
     const ratioJumped = Math.abs(prev.ratio - ratio) >= 0.04;
     if (!stateChanged && !ratioJumped && now - prev.sentAt < 900) return;
 
     lastTaskbarSyncRef.current = {
       hasTrack,
       isPlaying: player.isPlaying,
-      trackId,
+      trackKey,
       sentAt: now,
       ratio,
     };
@@ -2132,7 +2134,7 @@ function MiruKikuWorkspace() {
               account={dlsiteAccount}
               settings={settings}
               downloads={dlsiteDownloads}
-              playingFileId={player.currentTrack?.id ?? null}
+              playingTrackKey={playingTrackKey}
               focusWorkCode={focusCloudWorkCode}
               refreshSignal={homeRefreshSignal}
               onConsumeFocusWorkCode={() => setFocusCloudWorkCode(null)}

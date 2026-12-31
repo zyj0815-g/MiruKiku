@@ -30,7 +30,7 @@ import {
   Star,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   api,
   isTauriRuntime,
@@ -60,6 +60,7 @@ import {
   getSiblingEntriesByKind,
   workTypeLabel,
 } from '../utils/format';
+import { getTrackKey } from '../utils/trackKey';
 import { CoverBadges } from './CoverBadges';
 import { useContextMenu, type ContextMenuItem } from './ContextMenu';
 
@@ -68,7 +69,7 @@ interface DlsitePurchasesViewProps {
   account: DlsiteAccountStatus;
   settings: AppSettings;
   downloads: Record<string, DownloadTaskState>;
-  playingFileId: number | null;
+  playingTrackKey: string | null;
   focusWorkCode?: string | null;
   refreshSignal?: number;
   onConsumeFocusWorkCode?: () => void;
@@ -180,7 +181,7 @@ export function DlsitePurchasesView({
   account,
   settings,
   downloads,
-  playingFileId,
+  playingTrackKey,
   focusWorkCode,
   refreshSignal,
   onConsumeFocusWorkCode,
@@ -221,6 +222,7 @@ export function DlsitePurchasesView({
 
   // Selected purchased work detail / cloud play tree
   const [selected, setSelected] = useState<DlsitePurchasedWork | null>(null);
+  const treeRequest = useRef(0);
   const [playTree, setPlayTree] = useState<DlsitePlayTreeResponse | null>(null);
   const [loadingTree, setLoadingTree] = useState(false);
   const [expandedPaths, setExpandedPaths] = useState<Record<string, boolean>>({});
@@ -286,15 +288,17 @@ export function DlsitePurchasesView({
         onToast('请先登录 DLsite 账号再读取云端文件', 'info');
         return;
       }
+      const request = ++treeRequest.current;
       setLoadingTree(true);
       try {
         const tree = await api.dlsiteGetPlayFiles(purchase.workCode);
-        setPlayTree(tree);
+        if (treeRequest.current === request) setPlayTree(tree);
       } catch (e) {
+        if (treeRequest.current !== request) return;
         onToast(`获取云端文件清单失败：${String(e)}`, 'error');
         setPlayTree(null);
       } finally {
-        setLoadingTree(false);
+        if (treeRequest.current === request) setLoadingTree(false);
       }
     },
     [account.loggedIn, onToast],
@@ -490,6 +494,8 @@ export function DlsitePurchasesView({
     try {
       const status = await api.dlsiteLogout();
       onAccountChange(status);
+      treeRequest.current++;
+      setLoadingTree(false);
       setPlayTree(null);
       onToast('已退出 DLsite 登录（已同步的缓存列表保留供离线查阅）', 'info');
     } catch (e) {
@@ -885,7 +891,7 @@ export function DlsitePurchasesView({
         );
       }
 
-      const isPlaying = playingFileId === entry.id;
+      const isPlaying = playingTrackKey === getTrackKey(entry);
       const icon =
         entry.kind === 'audio' ? (
           <Music
