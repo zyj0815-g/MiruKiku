@@ -1,18 +1,18 @@
 # MiruKiku 見聴 使用手册与排错指南
 
-本手册对应当前源码，包含尚未发布的界面改动。如果你安装的是 `v0.2.0`，部分入口和布局会有所不同。可在 [README](../README.md#新版界面) 对照新旧界面。
+本手册适用于 MiruKiku `v0.3.0`。从 `v0.2.0` 升级的用户可在 [README](../README.md#新版界面) 对照新旧界面。
 
 ## 安装与首次导入
 
 ### Windows 安装包
 
-以下文件名以 [v0.2.0](https://github.com/zyj0815-g/MiruKiku/releases/tag/v0.2.0) 为例。
+从 [v0.3.0 发布页](https://github.com/zyj0815-g/MiruKiku/releases/tag/v0.3.0) 选择适合你的 Windows x64 版本。
 
 | 版本文件 | 适用场景 | 特点 |
 | :--- | :--- | :--- |
-| `MiruKiku_0.2.0_x64-setup.exe` | 大多数个人用户（推荐） | 简体中文 NSIS 安装向导，默认当前用户安装，无需管理员权限，支持自选安装目录 |
-| `MiruKiku_0.2.0_x64_zh-CN.msi` | 需要标准 MSI 包或统一部署 | 简体中文 WiX MSI 安装包 |
-| `MiruKiku_0.2.0_x64_portable.exe` | 临时体验或便携使用 | 单文件免安装，直接双击运行 |
+| `MiruKiku_0.3.0_x64-setup.exe` | 大多数个人用户（推荐） | 简体中文 NSIS 安装向导，默认当前用户安装，无需管理员权限，支持自选安装目录 |
+| `MiruKiku_0.3.0_x64_zh-CN.msi` | 需要标准 MSI 包或统一部署 | 简体中文 WiX MSI 安装包 |
+| `MiruKiku_0.3.0_x64_portable.exe` | 临时体验或便携使用 | 单文件免安装，直接双击运行 |
 
 运行需要 Microsoft Edge WebView2 Runtime。若首次启动无法打开窗口，请先确认系统已安装该运行时。
 

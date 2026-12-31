@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.0] - 2027-01-01
 
 此版本包含媒体库、作品详情和播放器重构。首次升级时，已有五星作品会一次性加入「我的喜爱」，原评分保留。升级前可按[使用手册](docs/USER_GUIDE.md#备份与迁移)备份数据库。
 
