@@ -18,7 +18,7 @@ import type {
   WorkSummary,
 } from '../types';
 import { workTypeLabel } from '../utils/format';
-import type { NavSection } from './Sidebar';
+import type { NavSection } from '../workspace/navigation';
 import { CoverBadges } from './CoverBadges';
 
 interface HomeViewProps {

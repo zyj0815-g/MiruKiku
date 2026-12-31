@@ -18,7 +18,7 @@ import type {
   FacetItem,
   WorkSummary,
 } from '../types';
-import type { NavSection } from './Sidebar';
+import type { NavSection } from '../workspace/navigation';
 import { WorkCard } from './WorkCard';
 
 interface SearchViewProps {

@@ -40,17 +40,7 @@ import type {
   MetadataFetchProgress,
 } from '../types';
 import { useContextMenu } from './ContextMenu';
-
-export type NavSection =
-  | { type: 'home' }
-  | { type: 'search' }
-  | { type: 'favorites' }
-  | { type: 'all' }
-  | { type: 'recent' }
-  | { type: 'workType'; workType: 'audio' | 'comic' | 'game' }
-  | { type: 'facet'; facet: 'cv' | 'circle' | 'tag' }
-  | { type: 'collection'; collectionId: number }
-  | { type: 'dlsitePurchases' };
+import type { NavSection } from '../workspace/navigation';
 
 interface SidebarProps {
   active: NavSection;

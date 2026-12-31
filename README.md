@@ -131,9 +131,22 @@ Windows 下的全部应用数据与缓存位置如下：
 ## 开发、测试与构建
 
 ### 环境要求
-- Node.js 20+
+- 推荐使用 Node.js 24 LTS
 - Rust Toolchain（MSVC 工具链）与 Windows 10/11（内置 WebView2 Runtime）
 - Linux / macOS 开发需参考 Tauri v2 官方系统依赖说明
+
+### 界面和数据层的代码入口
+
+| 修改内容 | 代码位置 |
+| --- | --- |
+| 页面组合、弹窗和跨页面操作 | [App.tsx](src/App.tsx) |
+| 顶栏、筛选、作品网格与列表 | [WorkspaceHeader](src/workspace/WorkspaceHeader.tsx)、[LibraryToolbar](src/workspace/LibraryToolbar.tsx)、[WorksView](src/workspace/WorksView.tsx) |
+| 导航、筛选条件和资料库请求 | [navigation](src/workspace/navigation.ts)、[libraryQuery](src/workspace/libraryQuery.ts)、[useLibraryData](src/workspace/useLibraryData.ts) |
+| 快捷键、Windows 播控和 DLsite 事件 | [useDesktopControls](src/workspace/useDesktopControls.ts)、[useDlsiteEvents](src/workspace/useDlsiteEvents.ts) |
+| 音频播放与循环 | [useAudioPlayer](src/hooks/useAudioPlayer.tsx)、[getTrackKey](src/utils/trackKey.ts) |
+| SQLite 连接、表结构和查询 | [db.rs](src-tauri/src/db.rs) 管理连接和共享类型，[db/](src-tauri/src/db/) 按职责组织方法与测试 |
+
+DLsite 会给每部作品的文件树重新编号。跨作品判断当前音轨时使用 `getTrackKey`，同一作品内的文件查找仍可用文件 ID。
 
 ### 常用命令
 ```bash
@@ -142,6 +155,9 @@ npm install
 
 # 启动桌面端开发模式
 npm run tauri:dev
+
+# 运行播放器、筛选和导航回归测试（Vitest + jsdom，无需启动 Tauri 或登录 DLsite）
+npm test
 
 # 运行 Rust 后端单元测试与端到端集成测试
 cargo test --manifest-path src-tauri/Cargo.toml
