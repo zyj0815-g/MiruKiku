@@ -1,14 +1,19 @@
 import {
-  BookOpen,
   ChevronLeft,
   ChevronRight,
   Cloud,
   FolderSync,
-  Gamepad2,
   Headphones,
+  Pause,
   Play,
+  RefreshCw,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { WorkCard } from './WorkCard';
+import { toVirtualWorkDetail } from '../utils/purchase';
+import { useAudioPlayer } from '../hooks/useAudioPlayer';
+import { formatDuration } from '../utils/format';
+import { trackLabel } from '../hooks/album';
 import { api } from '../api/bridge';
 import type {
   DlsiteAccountStatus,
@@ -17,16 +22,14 @@ import type {
   WorkQuery,
   WorkSummary,
 } from '../types';
-import { workTypeLabel } from '../utils/format';
 import type { NavSection } from './Sidebar';
-import { CoverBadges } from './CoverBadges';
-
 interface HomeViewProps {
   stats: LibraryStats | null;
   rootsCount: number;
   dlsiteAccount: DlsiteAccountStatus;
   refreshSignal: number;
   onOpenWork: (work: WorkSummary) => void;
+  onCast: (cv: string) => void;
   onOpenCloudWork: (workCode: string) => void;
   onQuickAction: (work: WorkSummary) => void;
   onWorkContextMenu?: (e: React.MouseEvent, work: WorkSummary) => void;
@@ -39,23 +42,6 @@ interface HomeViewProps {
     extra?: { onlySubtitled?: boolean; sortBy?: WorkQuery['sortBy'] },
   ) => void;
   onOpenLibraryManager: () => void;
-}
-
-interface HeroItem {
-  key: string;
-  kicker: string;
-  title: string;
-  subtitle: string;
-  coverUrl: string | null;
-  code: string | null;
-  work?: WorkSummary;
-  purchase?: DlsitePurchasedWork;
-}
-
-function TypeGlyph({ type }: { type: WorkSummary['workType'] }) {
-  if (type === 'comic') return <BookOpen size={18} />;
-  if (type === 'game') return <Gamepad2 size={18} />;
-  return <Headphones size={18} />;
 }
 
 interface HorizontalShelfProps {
@@ -128,12 +114,93 @@ function HorizontalShelf({
   );
 }
 
+function ResumeHero({
+  recent,
+  onOpenWork,
+  onQuickAction,
+}: {
+  recent: WorkSummary[];
+} & Pick<HomeViewProps, 'onOpenWork' | 'onQuickAction'>) {
+  const player = useAudioPlayer();
+  const resume = player.work ?? recent.find((w) => w.workType === 'audio');
+  const selected = player.work ? player.currentTrack : null;
+  const elapsed = selected ? player.currentTime : resume?.lastPositionSec || 0;
+  const duration = selected
+    ? player.duration
+    : resume?.lastTrackDurationSec || 0;
+  const trackName = selected?.name ?? resume?.lastTrackName;
+  if (!resume) return null;
+  return (
+    <section className="resume-hero">
+      {resume.coverUrl && (
+        <img className="resume-backdrop" alt="" src={resume.coverUrl} />
+      )}
+      <button
+        aria-label="查看作品详情"
+        className="resume-cover"
+        onClick={() => onOpenWork(resume)}
+      >
+        {resume.coverUrl ? (
+          <img alt="" src={resume.coverUrl} />
+        ) : (
+          <Headphones size={44} />
+        )}
+      </button>
+      <div className="resume-body">
+        <span>
+          <Headphones size={15} /> 继续聆听
+        </span>
+        <h2>{resume.title}</h2>
+        <p>
+          {[
+            trackName &&
+              trackLabel(trackName, selected ? player.currentIndex : undefined),
+            resume.cvs.join('、') || resume.circleName,
+          ]
+            .filter(Boolean)
+            .join(' · ')}
+        </p>
+        <div>
+          <button
+            className="btn btn-primary"
+            onClick={() =>
+              selected ? player.togglePlay() : onQuickAction(resume)
+            }
+          >
+            {selected && player.isPlaying ? (
+              <>
+                <Pause size={15} fill="currentColor" />
+                暂停
+              </>
+            ) : (
+              <>
+                <Play size={15} fill="currentColor" />
+                继续播放
+              </>
+            )}
+          </button>
+          <button className="btn" onClick={() => onOpenWork(resume)}>
+            作品详情
+          </button>
+        </div>
+        {duration > 0 && (
+          <span>
+            <progress max={duration} value={elapsed} />
+            本轨剩余 {formatDuration(Math.max(0, duration - elapsed))}
+          </span>
+        )}
+      </div>
+    </section>
+  );
+}
+
 export function HomeView({
   stats,
   rootsCount,
   dlsiteAccount,
   refreshSignal,
   onOpenWork,
+  onCast,
   onOpenCloudWork,
   onQuickAction,
   onWorkContextMenu,
@@ -150,6 +217,28 @@ export function HomeView({
   const [purchases, setPurchases] = useState<DlsitePurchasedWork[]>([]);
   const [loading, setLoading] = useState(true);
 
+  const [failure, setFailure] = useState('');
+  const [retry, setRetry] = useState(0);
+  const [shuffleBusy, setShuffleBusy] = useState(false);
+  const cast = new Map<string, number>();
+  for (const work of recent) {
+    if (work.workType !== 'audio') continue;
+    for (const cv of work.cvs) cast.set(cv, (cast.get(cv) ?? 0) + 1);
+  }
+  const frequentCast = [...cast]
+    .filter(([, count]) => count > 1)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 8);
+  const recommended = [...latest, ...randomPicks].filter(
+    (w, i, all) =>
+      all.findIndex((x) => x.id === w.id) === i &&
+      !favorites.some((f) => f.id === w.id) &&
+      favorites.some(
+        (f) =>
+          f.cvs.some((cv) => w.cvs.includes(cv)) ||
+          f.tags.some((tag) => w.tags.includes(tag)),
+      ),
+  );
   useEffect(() => {
     let cancelled = false;
     const load = async () => {
@@ -173,7 +262,7 @@ export function HomeView({
             limit: 16,
           }),
           api.listWorks({
-            minRating: 5,
+            onlyFavorites: true,
             sortBy: 'created_at',
             sortDir: 'desc',
             limit: 16,
@@ -207,6 +296,9 @@ export function HomeView({
         setRandomPicks(rnd.items);
         setComics(com.items);
         setPurchases(pur);
+        setFailure('');
+      } catch (e) {
+        if (!cancelled) setFailure(String(e));
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -215,65 +307,20 @@ export function HomeView({
     return () => {
       cancelled = true;
     };
-  }, [refreshSignal, dlsiteAccount.purchaseCount]);
+  }, [refreshSignal, dlsiteAccount.purchaseCount, retry]);
 
-  const heroItems = useMemo<HeroItem[]>(() => {
-    const picked: HeroItem[] = [];
-    const seen = new Set<string>();
-
-    const pushWork = (w: WorkSummary | undefined, kicker: string) => {
-      if (!w || picked.length >= 6) return;
-      const key = w.workCode ? `code:${w.workCode.toUpperCase()}` : `id:${w.id}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      picked.push({
-        key,
-        kicker,
-        title: w.title,
-        subtitle:
-          w.cvs.length > 0
-            ? `CV: ${w.cvs.slice(0, 2).join(' / ')}`
-            : w.circleName || workTypeLabel(w.workType),
-        coverUrl: w.coverUrl,
-        code: w.workCode,
-        work: w,
-      });
-    };
-
-    const pushPurchase = (p: DlsitePurchasedWork | undefined, kicker: string) => {
-      if (!p || picked.length >= 6) return;
-      const key = `code:${p.workCode.toUpperCase()}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      picked.push({
-        key,
-        kicker,
-        title: p.title,
-        subtitle: p.circleName || p.workCode,
-        coverUrl: p.coverUrl || p.thumbUrl,
-        code: p.workCode,
-        purchase: p,
-      });
-    };
-
-    pushWork(recent[0], '继续聆听');
-    pushWork(subtitled[0], '同步字幕精选');
-    pushPurchase(purchases[0], 'DLsite 新购');
-    for (const r of randomPicks) {
-      pushWork(r, '专属随机推荐');
-    }
-    for (const l of latest) {
-      pushWork(l, '最新入库');
-    }
-    for (const p of purchases.slice(1)) {
-      pushPurchase(p, 'DLsite 已购');
-    }
-    return picked;
-  }, [recent, subtitled, purchases, randomPicks, latest]);
-
+  if (failure)
+    return (
+      <div className="empty-state" role="alert">
+        <p>{failure}</p>
+        <button className="btn" onClick={() => setRetry((n) => n + 1)}>
+          重试
+        </button>
+      </div>
+    );
   if (loading && latest.length === 0 && purchases.length === 0) {
     return (
-      <div className="empty-state">
+      <div className="empty-state" role="status">
         <p>正在整理主页画廊...</p>
       </div>
     );
@@ -289,9 +336,17 @@ export function HomeView({
       <div className="empty-state">
         <h3>欢迎使用 MiruKiku 見聴</h3>
         <p>
-          添加你的 DLsite 作品目录或本地音声 / 漫画 / 游戏文件夹即可自动建立媒体库画廊，或登录 DLsite 账号在线浏览已购作品。
+          添加你的 DLsite 作品目录或本地音声 / 漫画 /
+          游戏文件夹即可自动建立媒体库画廊，或登录 DLsite 账号在线浏览已购作品。
         </p>
-        <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginTop: '8px' }}>
+        <div
+          style={{
+            display: 'flex',
+            gap: '10px',
+            flexWrap: 'wrap',
+            marginTop: '8px',
+          }}
+        >
           <button
             type="button"
             className="btn btn-primary"
@@ -314,139 +369,22 @@ export function HomeView({
   }
 
   const renderWorkShelfCard = (w: WorkSummary) => (
-    <article
-      key={`${w.isCloudOnly ? 'cloud' : 'local'}-${w.id}`}
-      className="shelf-card"
-      onClick={() => onOpenWork(w)}
-      onContextMenu={(e) => onWorkContextMenu?.(e, w)}
-    >
-      <div className="shelf-cover-wrap">
-        {w.coverUrl ? (
-          <img
-            src={w.coverUrl}
-            alt={w.title}
-            className="work-cover-img"
-            loading="lazy"
-          />
-        ) : (
-          <div className="work-cover-placeholder">
-            <TypeGlyph type={w.workType} />
-            <div className="work-cover-placeholder-code">
-              {w.workCode || 'LOCAL'}
-            </div>
-          </div>
-        )}
-        <CoverBadges
-          workCode={w.workCode}
-          ageRating={w.ageRating}
-          isCloudOnly={Boolean(w.isCloudOnly)}
-          totalDurationSec={w.totalDurationSec}
-          isArchive={w.isArchive}
-        />
-        <button
-          type="button"
-          className="card-quick-action"
-          title={
-            w.isCloudOnly
-              ? '打开云端文件'
-              : w.workType === 'comic'
-                ? '打开阅读器'
-                : '立即播放'
-          }
-          aria-label={`快捷打开 ${w.title}`}
-          onClick={(e) => {
-            e.stopPropagation();
-            onQuickAction(w);
-          }}
-        >
-          {w.isCloudOnly ? (
-            <Play size={16} fill="currentColor" />
-          ) : w.workType === 'comic' ? (
-            <BookOpen size={16} />
-          ) : w.workType === 'game' ? (
-            <Gamepad2 size={16} />
-          ) : (
-            <Play size={16} fill="currentColor" />
-          )}
-        </button>
-      </div>
-      <div className="shelf-card-meta">
-        <h3 className="shelf-card-title" title={w.title}>
-          {w.title}
-        </h3>
-        <div className="shelf-card-sub">
-          {w.cvs.length > 0
-            ? w.cvs.slice(0, 2).join(' / ')
-            : w.circleName || w.workCode || workTypeLabel(w.workType)}
-        </div>
-      </div>
-    </article>
+    <WorkCard
+      key={w.id}
+      work={w}
+      viewMode="grid"
+      onOpen={onOpenWork}
+      onQuickAction={onQuickAction}
+      onContextMenu={onWorkContextMenu}
+    />
   );
-
   return (
     <div className="home-view">
-      {/* Row 1: Editorial Hero Recommendations */}
-      {heroItems.length > 0 && (
-        <HorizontalShelf title="专属精选推荐" variant="hero">
-          {heroItems.map((item) => (
-            <article
-              key={item.key}
-              className="home-hero-card"
-              onContextMenu={(e) => {
-                if (item.work) onWorkContextMenu?.(e, item.work);
-                else if (item.purchase) onPurchaseContextMenu?.(e, item.purchase);
-              }}
-              onClick={() => {
-                if (item.work) {
-                  onOpenWork(item.work);
-                } else if (item.purchase) {
-                  if (item.purchase.localWorkId) {
-                    onNavigate({ type: 'dlsitePurchases' });
-                    onOpenCloudWork(item.purchase.workCode);
-                  } else {
-                    onOpenCloudWork(item.purchase.workCode);
-                  }
-                } else {
-                  onNavigate({ type: 'dlsitePurchases' });
-                }
-              }}
-            >
-              {item.coverUrl ? (
-                <img
-                  src={item.coverUrl}
-                  alt={item.title}
-                  className="home-hero-img"
-                  loading="lazy"
-                />
-              ) : (
-                <div className="home-hero-placeholder">
-                  <span>{item.code || 'MIRUKIKU'}</span>
-                </div>
-              )}
-              <div className="home-hero-scrim" />
-              <div className="home-hero-content">
-                <div className="home-hero-kicker">{item.kicker}</div>
-                <h3 className="home-hero-title">{item.title}</h3>
-                <div className="home-hero-sub">{item.subtitle}</div>
-              </div>
-              {item.work && (
-                <button
-                  type="button"
-                  className="home-hero-play"
-                  title="立即播放 / 打开"
-                  aria-label={`打开 ${item.title}`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onQuickAction(item.work!);
-                  }}
-                >
-                  <Play size={18} fill="currentColor" />
-                </button>
-              )}
-            </article>
-          ))}
-        </HorizontalShelf>
-      )}
+      <ResumeHero
+        recent={recent}
+        onOpenWork={onOpenWork}
+        onQuickAction={onQuickAction}
+      />
 
       {/* Row 2+: Horizontal Frameless Artwork Shelves */}
       {recent.length > 0 && (
@@ -458,72 +396,57 @@ export function HomeView({
         </HorizontalShelf>
       )}
 
+      {frequentCast.length > 0 && (
+        <section className="library-filters">
+          <strong>常听声优</strong>
+          {frequentCast.map(([cv]) => (
+            <button key={cv} className="btn" onClick={() => onCast(cv)}>
+              {cv}
+            </button>
+          ))}
+        </section>
+      )}
+
       {latest.length > 0 && (
         <HorizontalShelf
           title="最新入库"
-          onSeeAll={() =>
-            onNavigate({ type: 'all' }, { sortBy: 'created_at' })
-          }
+          onSeeAll={() => onNavigate({ type: 'all' }, { sortBy: 'created_at' })}
         >
           {latest.map(renderWorkShelfCard)}
         </HorizontalShelf>
       )}
-
+      {recommended.length > 0 && (
+        <HorizontalShelf title="为你推荐">
+          {recommended.map(renderWorkShelfCard)}
+        </HorizontalShelf>
+      )}
       {purchases.length > 0 && (
         <HorizontalShelf
           title="DLsite 已购"
           onSeeAll={() => onNavigate({ type: 'dlsitePurchases' })}
         >
           {purchases.map((p) => (
-            <article
+            <WorkCard
               key={p.workCode}
-              className="shelf-card"
-              onClick={() => onOpenCloudWork(p.workCode)}
+              viewMode="grid"
+              work={{
+                ...toVirtualWorkDetail(p, []),
+                id: p.localWorkId || 0,
+                isCloudOnly: !p.localWorkId,
+                isDownloaded: !!p.localWorkId,
+                totalDurationSec: p.localDurationSec || 0,
+              }}
+              onOpen={() => onOpenCloudWork(p.workCode)}
               onContextMenu={(e) => onPurchaseContextMenu?.(e, p)}
-            >
-              <div className="shelf-cover-wrap">
-                {p.coverUrl || p.thumbUrl ? (
-                  <img
-                    src={p.coverUrl || p.thumbUrl || ''}
-                    alt={p.title}
-                    className="work-cover-img"
-                    loading="lazy"
-                  />
-                ) : (
-                  <div className="work-cover-placeholder">
-                    <Cloud size={18} />
-                    <div className="work-cover-placeholder-code">
-                      {p.workCode}
-                    </div>
-                  </div>
-                )}
-                <CoverBadges
-                  workCode={p.workCode}
-                  ageRating={p.ageRating}
-                  isCloudOnly={!p.localWorkId}
-                  totalDurationSec={p.localDurationSec}
-                  isArchive={p.localIsArchive}
-                />
-              </div>
-              <div className="shelf-card-meta">
-                <h3 className="shelf-card-title" title={p.title}>
-                  {p.title}
-                </h3>
-                <div className="shelf-card-sub">
-                  {p.circleName || p.workCode}
-                </div>
-              </div>
-            </article>
+              onQuickAction={(w) => onQuickAction(w)}
+            />
           ))}
         </HorizontalShelf>
       )}
-
       {subtitled.length > 0 && (
         <HorizontalShelf
           title="含字幕音声"
-          onSeeAll={() =>
-            onNavigate({ type: 'all' }, { onlySubtitled: true })
-          }
+          onSeeAll={() => onNavigate({ type: 'all' }, { onlySubtitled: true })}
         >
           {subtitled.map(renderWorkShelfCard)}
         </HorizontalShelf>
@@ -531,7 +454,7 @@ export function HomeView({
 
       {favorites.length > 0 && (
         <HorizontalShelf
-          title="喜爱作品"
+          title="我的喜爱"
           onSeeAll={() => onNavigate({ type: 'favorites' })}
         >
           {favorites.map(renderWorkShelfCard)}
@@ -541,12 +464,42 @@ export function HomeView({
       {comics.length > 0 && (
         <HorizontalShelf
           title="漫画 / CG / PDF"
-          onSeeAll={() =>
-            onNavigate({ type: 'workType', workType: 'comic' })
-          }
+          onSeeAll={() => onNavigate({ type: 'workType', workType: 'comic' })}
         >
           {comics.map(renderWorkShelfCard)}
         </HorizontalShelf>
+      )}
+      {randomPicks.length > 0 && (
+        <div className="discover">
+          <HorizontalShelf title="随机发现">
+            {randomPicks.map(renderWorkShelfCard)}
+          </HorizontalShelf>
+          <button
+            className="btn btn-ghost"
+            disabled={shuffleBusy}
+            onClick={async () => {
+              setShuffleBusy(true);
+              try {
+                setRandomPicks(
+                  (
+                    await api.listWorks({
+                      sortBy: 'random',
+                      randomSeed: Date.now(),
+                      limit: 8,
+                    })
+                  ).items,
+                );
+              } catch (e) {
+                setFailure(String(e));
+              } finally {
+                setShuffleBusy(false);
+              }
+            }}
+          >
+            <RefreshCw size={14} />
+            换一批
+          </button>
+        </div>
       )}
     </div>
   );

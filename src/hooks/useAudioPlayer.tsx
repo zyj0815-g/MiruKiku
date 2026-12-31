@@ -3,11 +3,14 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useEffectEvent,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type ReactNode,
 } from 'react';
+import { PlaybackContext } from './playback';
 import { api } from '../api/bridge';
 import type {
   MediaEntry,
@@ -16,7 +19,7 @@ import type {
   WorkDetail,
 } from '../types';
 
-export type LoopMode = 'sequential' | 'list' | 'single' | 'shuffle';
+export type LoopMode = 'sequential' | 'list' | 'single';
 
 export interface SleepTimerState {
   mode: 'off' | 'minutes' | 'end_of_track';
@@ -37,6 +40,8 @@ interface AudioPlayerContextValue {
   preservesPitch: boolean;
   stereoPan: number; // -1.0 (L) to +1.0 (R)
   loopMode: LoopMode;
+  shuffle: boolean;
+  toggleShuffle: () => void;
   abLoop: { a: number | null; b: number | null };
   sleepTimer: SleepTimerState;
   subtitle: ParsedSubtitle | null;
@@ -96,6 +101,10 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
   const [currentIndex, setCurrentIndex] = useState<number>(-1);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
+  const lastTime = useRef(0);
+  useLayoutEffect(() => {
+    lastTime.current = currentTime;
+  }, [currentTime]);
   const [duration, setDuration] = useState(0);
   const [volume, setVolumeState] = useState(0.88);
   const [muted, setMuted] = useState(false);
@@ -103,6 +112,40 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
   const [preservesPitch, setPreservesPitchState] = useState(true);
   const [stereoPan, setStereoPanState] = useState(0);
   const [loopMode, setLoopMode] = useState<LoopMode>('list');
+  const [shuffle, setShuffle] = useState(false);
+  // One shuffled pass per queue. The current item is excluded until a new pass.
+  const shuffled = useRef<number[]>([]);
+  const played = useRef<number[]>([]);
+  const resetShuffle = useCallback(() => {
+    shuffled.current = [];
+    played.current = [];
+  }, []);
+  const shuffleNext = useCallback(
+    (automatic: boolean) => {
+      if (shuffled.current.length === 0) {
+        if (
+          automatic &&
+          loopMode === 'sequential' &&
+          (queue.length <= 1 || played.current.length)
+        )
+          return -1;
+        shuffled.current = Array.from(
+          { length: queue.length },
+          (_, i) => i,
+        ).filter((i) => i !== currentIndex);
+      }
+      const [next] = shuffled.current.splice(
+        Math.floor(Math.random() * shuffled.current.length),
+        1,
+      );
+      played.current = [
+        ...played.current.slice(-Math.max(1, queue.length)),
+        currentIndex,
+      ];
+      return next ?? currentIndex;
+    },
+    [queue.length, currentIndex, loopMode],
+  );
   const [abLoop, setAbLoop] = useState<{ a: number | null; b: number | null }>({
     a: null,
     b: null,
@@ -114,21 +157,25 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
   const [subtitle, setSubtitle] = useState<ParsedSubtitle | null>(null);
   const [subtitleOffsetSec, setSubtitleOffsetSec] = useState(0);
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [drawerTab, setDrawerTab] = useState<'none' | 'lyrics' | 'queue'>('lyrics');
+  const [drawerTab, setDrawerTab] = useState<'none' | 'lyrics' | 'queue'>(
+    'lyrics',
+  );
   const [showFloatingLyric, setShowFloatingLyric] = useState(true);
 
   const pendingSeekRef = useRef<number | null>(null);
   const lastSavedAtRef = useRef<number>(0);
-  const currentTrackIdRef = useRef<number | null>(null);
+  const playbackGeneration = useRef(0);
+  const subtitleGeneration = useRef(0);
+  const [playRequest, setPlayRequest] = useState(0);
 
   const currentTrack =
     currentIndex >= 0 && currentIndex < queue.length
       ? queue[currentIndex]
       : null;
 
-  useEffect(() => {
-    currentTrackIdRef.current = currentTrack?.id ?? null;
-  }, [currentTrack?.id]);
+  // Cloud file IDs are only unique inside a single work's file tree.
+  const sourceUrl = currentTrack?.mediaUrl;
+  const sourceId = currentTrack?.id;
 
   // Initialize hidden <audio> element once
   useEffect(() => {
@@ -139,6 +186,7 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     return () => {
       el.pause();
       el.src = '';
+      audioRef.current = null;
     };
   }, []);
 
@@ -202,17 +250,21 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     anyEl.webkitPreservesPitch = preservesPitch;
   }, [playbackRate, preservesPitch]);
 
+  const fade =
+    sleepTimer.mode === 'minutes'
+      ? Math.min(1, sleepTimer.remainingSec / 5)
+      : 1;
+  const effective = muted ? 0 : volume * fade;
   useEffect(() => {
     const el = audioRef.current;
     if (!el) return;
-    const effective = muted ? 0 : volume;
     if (gainRef.current) {
       gainRef.current.gain.value = effective;
       el.volume = 1;
     } else {
       el.volume = Math.min(1, Math.max(0, effective));
     }
-  }, [volume, muted]);
+  }, [effective, sourceUrl, playRequest]);
 
   useEffect(() => {
     if (pannerRef.current) {
@@ -220,10 +272,24 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     }
   }, [stereoPan]);
 
-  // Load track into <audio> element + auto-load matched subtitle
-  useEffect(() => {
+  // Metadata edits and subtitle mounts must not reload an already playing stream.
+  const loadTrack = useEffectEvent(() => {
+    const generation = ++playbackGeneration.current;
+    const subtitleRequest = ++subtitleGeneration.current;
+    const acceptSubtitle = (parsed: ParsedSubtitle) => {
+      if (audioRef.current && subtitleGeneration.current === subtitleRequest)
+        setSubtitle(parsed);
+    };
     const el = audioRef.current;
-    if (!el || !currentTrack || !currentTrack.mediaUrl) return;
+    if (!el || !currentTrack) return;
+    if (!currentTrack.mediaUrl) {
+      el.pause();
+      el.removeAttribute('src');
+      setIsPlaying(false);
+      setSubtitle(null);
+      return;
+    }
+    const initialPosition = pendingSeekRef.current ?? 0;
 
     setAbLoop({ a: null, b: null });
     setSubtitleOffsetSec(0);
@@ -238,7 +304,7 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     if (currentTrack.mountedSubtitlePath) {
       api
         .parseExternalSubtitle(currentTrack.mountedSubtitlePath)
-        .then((parsed) => setSubtitle(parsed))
+        .then(acceptSubtitle)
         .catch(() => {});
     } else if (
       currentTrack.matchedSubtitleId &&
@@ -246,7 +312,7 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     ) {
       api
         .getSubtitleCues(currentTrack.matchedSubtitleId)
-        .then((parsed) => setSubtitle(parsed))
+        .then(acceptSubtitle)
         .catch(() => {});
     } else if (
       currentTrack.matchedSubtitleId &&
@@ -264,32 +330,41 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
             subEntry.name,
             subEntry.remoteRevision,
           )
-          .then((parsed) => setSubtitle(parsed))
+          .then(acceptSubtitle)
           .catch(() => {});
       }
     }
 
     ensureAudioGraph();
+    if (gainRef.current) {
+      gainRef.current.gain.value = effective;
+      el.volume = 1;
+    }
     if (audioCtxRef.current?.state === 'suspended') {
       void audioCtxRef.current.resume();
     }
 
     el.play()
       .then(() => {
+        if (
+          audioRef.current !== el ||
+          generation !== playbackGeneration.current
+        )
+          return;
         setIsPlaying(true);
         if (work && work.id > 0 && currentTrack.id > 0) {
           void api
             .saveMediaProgress(
               work.id,
               currentTrack.id,
-              pendingSeekRef.current ?? 0,
+              el.currentTime || initialPosition,
               true,
             )
             .catch(() => {});
         }
       })
       .catch(() => {
-        setIsPlaying(false);
+        if (generation === playbackGeneration.current) setIsPlaying(false);
       });
 
     // Update OS Media Session API
@@ -301,7 +376,11 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
         artwork: work.coverUrl ? [{ src: work.coverUrl }] : [],
       });
     }
-  }, [currentTrack?.id]);
+  });
+
+  useEffect(() => {
+    loadTrack();
+  }, [sourceUrl, sourceId, playRequest]);
 
   // Audio events (timeupdate, A-B loop check, ended, periodic progress saving)
   useEffect(() => {
@@ -359,21 +438,24 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
         setIsPlaying(false);
         return;
       }
-      if (loopMode === 'single') {
-        el.currentTime = 0;
-        void el.play();
-        return;
-      }
       if (queue.length === 0) return;
-      if (loopMode === 'shuffle') {
-        const next = Math.floor(Math.random() * queue.length);
+      const next =
+        loopMode === 'single'
+          ? currentIndex
+          : shuffle
+            ? shuffleNext(true)
+            : currentIndex + 1 < queue.length
+              ? currentIndex + 1
+              : loopMode === 'list'
+                ? 0
+                : -1;
+      if (next === currentIndex) {
+        el.currentTime = 0;
+        setCurrentTime(0);
+        void el.play().catch(() => setIsPlaying(false));
+      } else if (next >= 0) {
+        pendingSeekRef.current = null;
         setCurrentIndex(next);
-        return;
-      }
-      if (currentIndex + 1 < queue.length) {
-        setCurrentIndex(currentIndex + 1);
-      } else if (loopMode === 'list') {
-        setCurrentIndex(0);
       } else {
         setIsPlaying(false);
       }
@@ -391,41 +473,32 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
       el.removeEventListener('pause', onPause);
       el.removeEventListener('ended', onEnded);
     };
-  }, [abLoop, loopMode, queue.length, currentIndex, sleepTimer.mode, persistProgress]);
+  }, [
+    abLoop,
+    shuffle,
+    shuffleNext,
+    loopMode,
+    queue.length,
+    currentIndex,
+    sleepTimer.mode,
+    persistProgress,
+  ]);
 
-  // Sleep timer countdown with 5-second smooth fade-out
+  // A deadline also handles timer throttling while the app is in the background.
+  const [sleepDeadline, setSleepDeadline] = useState<number | null>(null);
   useEffect(() => {
-    if (sleepTimer.mode !== 'minutes') return;
+    if (sleepTimer.mode !== 'minutes' || sleepDeadline === null) return;
     const id = window.setInterval(() => {
-      setSleepTimer((prev) => {
-        if (prev.mode !== 'minutes') return prev;
-        const nextSec = prev.remainingSec - 1;
-        const el = audioRef.current;
-        if (nextSec <= 5 && nextSec > 0 && el) {
-          const fadeFactor = nextSec / 5;
-          if (gainRef.current) {
-            gainRef.current.gain.value = (muted ? 0 : volume) * fadeFactor;
-          } else {
-            el.volume = Math.min(1, (muted ? 0 : volume) * fadeFactor);
-          }
-        }
-        if (nextSec <= 0) {
-          if (el) {
-            el.pause();
-            // Restore volume after pausing so next manual play isn't silent
-            if (gainRef.current) {
-              gainRef.current.gain.value = muted ? 0 : volume;
-            } else {
-              el.volume = Math.min(1, muted ? 0 : volume);
-            }
-          }
-          return { mode: 'off', remainingSec: 0 };
-        }
-        return { mode: 'minutes', remainingSec: nextSec };
-      });
+      const remainingSec = Math.ceil((sleepDeadline - Date.now()) / 1000);
+      if (remainingSec <= 0) {
+        audioRef.current?.pause();
+        setSleepTimer({ mode: 'off', remainingSec: 0 });
+      } else {
+        setSleepTimer({ mode: 'minutes', remainingSec });
+      }
     }, 1000);
     return () => window.clearInterval(id);
-  }, [sleepTimer.mode, volume, muted]);
+  }, [sleepTimer.mode, sleepDeadline]);
 
   const playTrack = useCallback(
     (
@@ -440,11 +513,13 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
         effectiveQueue.findIndex((t) => t.id === track.id),
       );
       pendingSeekRef.current = resumePosition > 1 ? resumePosition : null;
+      setPlayRequest((n) => n + 1);
       setWork(nextWork);
+      resetShuffle();
       setQueue(effectiveQueue);
       setCurrentIndex(idx);
     },
-    [],
+    [resetShuffle],
   );
 
   const updateWork = useCallback((nextWork: WorkDetail) => {
@@ -459,7 +534,7 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
   const resumePlayback = useCallback(() => {
     const el = audioRef.current;
     if (!el || !currentTrack) return;
-    const targetTrackId = currentTrack.id;
+    const generation = playbackGeneration.current;
     const mediaUrl = currentTrack.mediaUrl;
     ensureAudioGraph();
     if (audioCtxRef.current?.state === 'suspended') {
@@ -469,30 +544,30 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     const savedTime =
       Number.isFinite(el.currentTime) && el.currentTime > 0
         ? el.currentTime
-        : currentTime;
+        : lastTime.current;
 
     const needsReload =
       Boolean(mediaUrl) &&
       (Boolean(el.error) || (el.readyState === 0 && el.src !== mediaUrl));
 
     if (needsReload && mediaUrl) {
-      pendingSeekRef.current = savedTime > 1 ? savedTime : pendingSeekRef.current;
+      pendingSeekRef.current =
+        savedTime > 1 ? savedTime : pendingSeekRef.current;
       el.src = mediaUrl;
       el.load();
     }
 
     const attemptPlay = () =>
-      el
-        .play()
-        .then(() => {
-          if (currentTrackIdRef.current === targetTrackId) {
-            setIsPlaying(true);
-          }
-        });
+      el.play().then(() => {
+        if (generation === playbackGeneration.current) {
+          setIsPlaying(true);
+        }
+      });
 
     void attemptPlay().catch(() => {
       // Retry once in case an online DLsite Play stream dropped while paused
-      if (!mediaUrl || currentTrackIdRef.current !== targetTrackId) {
+      if (generation !== playbackGeneration.current) return;
+      if (!mediaUrl) {
         setIsPlaying(false);
         return;
       }
@@ -506,17 +581,17 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
       void el
         .play()
         .then(() => {
-          if (currentTrackIdRef.current === targetTrackId) {
+          if (generation === playbackGeneration.current) {
             setIsPlaying(true);
           }
         })
         .catch(() => {
-          if (currentTrackIdRef.current === targetTrackId) {
+          if (generation === playbackGeneration.current) {
             setIsPlaying(false);
           }
         });
     });
-  }, [currentTrack, currentTime, ensureAudioGraph]);
+  }, [currentTrack, ensureAudioGraph]);
 
   const pausePlayback = useCallback(() => {
     const el = audioRef.current;
@@ -535,13 +610,19 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     }
   }, [currentTrack, resumePlayback, pausePlayback]);
 
-  const seek = useCallback((sec: number) => {
-    const el = audioRef.current;
-    if (!el) return;
-    const clamped = Math.max(0, Math.min(sec, el.duration || duration || sec));
-    el.currentTime = clamped;
-    setCurrentTime(clamped);
-  }, [duration]);
+  const seek = useCallback(
+    (sec: number) => {
+      const el = audioRef.current;
+      if (!el) return;
+      const clamped = Math.max(
+        0,
+        Math.min(sec, el.duration || duration || sec),
+      );
+      el.currentTime = clamped;
+      setCurrentTime(clamped);
+    },
+    [duration],
+  );
 
   const skipBy = useCallback(
     (delta: number) => {
@@ -555,12 +636,13 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
   const playNext = useCallback(() => {
     if (queue.length === 0) return;
     persistProgress(false);
-    if (loopMode === 'shuffle') {
-      setCurrentIndex(Math.floor(Math.random() * queue.length));
-    } else {
-      setCurrentIndex((i) => (i + 1) % queue.length);
-    }
-  }, [queue.length, loopMode, persistProgress]);
+    pendingSeekRef.current = null;
+    const next = shuffle
+      ? shuffleNext(false)
+      : (currentIndex + 1) % queue.length;
+    if (next === currentIndex) setPlayRequest((n) => n + 1);
+    setCurrentIndex(next);
+  }, [currentIndex, queue.length, shuffle, shuffleNext, persistProgress]);
 
   const playPrev = useCallback(() => {
     const el = audioRef.current;
@@ -571,48 +653,49 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     }
     if (queue.length === 0) return;
     persistProgress(false);
-    setCurrentIndex((i) => (i - 1 + queue.length) % queue.length);
-  }, [queue.length, persistProgress]);
+    pendingSeekRef.current = null;
+    const prev = shuffle ? played.current.pop() : undefined;
+    if (prev != null && prev !== currentIndex)
+      shuffled.current.push(currentIndex);
+    if (queue.length === 1) setPlayRequest((n) => n + 1);
+    setCurrentIndex((i) => prev ?? (i - 1 + queue.length) % queue.length);
+  }, [currentIndex, queue.length, shuffle, persistProgress]);
 
   const selectQueueIndex = useCallback(
     (idx: number) => {
       if (idx >= 0 && idx < queue.length) {
         persistProgress(false);
         pendingSeekRef.current = null;
+        resetShuffle();
+        if (idx === currentIndex) setPlayRequest((n) => n + 1);
         setCurrentIndex(idx);
       }
     },
-    [queue.length, persistProgress],
+    [currentIndex, queue.length, persistProgress, resetShuffle],
   );
 
   const cycleLoopMode = useCallback(() => {
     setLoopMode((m) =>
-      m === 'list'
-        ? 'single'
-        : m === 'single'
-          ? 'shuffle'
-          : m === 'shuffle'
-            ? 'sequential'
-            : 'list',
+      m === 'list' ? 'single' : m === 'single' ? 'sequential' : 'list',
     );
   }, []);
 
   const setAbPointA = useCallback(() => {
-    const t = audioRef.current?.currentTime ?? currentTime;
+    const t = audioRef.current?.currentTime ?? lastTime.current;
     setAbLoop((prev) => ({
       a: t,
       b: prev.b !== null && prev.b > t ? prev.b : null,
     }));
-  }, [currentTime]);
+  }, []);
 
   const setAbPointB = useCallback(() => {
-    const t = audioRef.current?.currentTime ?? currentTime;
+    const t = audioRef.current?.currentTime ?? lastTime.current;
     setAbLoop((prev) => {
       const a = prev.a ?? 0;
       if (t <= a + 0.3) return prev;
       return { a, b: t };
     });
-  }, [currentTime]);
+  }, []);
 
   const clearAbLoop = useCallback(() => {
     setAbLoop({ a: null, b: null });
@@ -620,6 +703,7 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
 
   const selectSubtitleFile = useCallback(
     async (fileId: number | null) => {
+      const request = ++subtitleGeneration.current;
       if (fileId === null) {
         setSubtitle(null);
         return;
@@ -633,28 +717,32 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
             subEntry.name,
             subEntry.remoteRevision,
           );
-          setSubtitle(parsed);
+          if (request === subtitleGeneration.current) setSubtitle(parsed);
         }
         return;
       }
       const parsed = await api.getSubtitleCues(fileId);
-      setSubtitle(parsed);
+      if (request === subtitleGeneration.current) setSubtitle(parsed);
     },
     [work],
   );
 
   const loadExternalSubtitle = useCallback(
     async (filePath: string) => {
+      const request = ++subtitleGeneration.current;
       const parsed = await api.parseExternalSubtitle(filePath);
+      if (request !== subtitleGeneration.current) return;
       setSubtitle(parsed);
       if (work && currentTrack) {
-        const workKey = work.workCode?.trim().toUpperCase() || `local:${work.id}`;
+        const workKey =
+          work.workCode?.trim().toUpperCase() || `local:${work.id}`;
         try {
           const mounted = await api.mountSubtitleForTrack(
             workKey,
             currentTrack.virtualPath,
             filePath,
           );
+          if (request !== subtitleGeneration.current) return;
           setQueue((prev) =>
             prev.map((t) =>
               t.virtualPath === currentTrack.virtualPath
@@ -693,7 +781,9 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
   const unmountCurrentSubtitle = useCallback(async () => {
     if (!work || !currentTrack) return;
     const workKey = work.workCode?.trim().toUpperCase() || `local:${work.id}`;
+    const request = ++subtitleGeneration.current;
     await api.unmountSubtitleForTrack(workKey, currentTrack.virtualPath);
+    if (request !== subtitleGeneration.current) return;
     setSubtitle(null);
     setQueue((prev) =>
       prev.map((t) =>
@@ -753,6 +843,49 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     navigator.mediaSession.setActionHandler('previoustrack', playPrev);
   }, [resumePlayback, pausePlayback, playNext, playPrev]);
 
+  const controls = useMemo(
+    () => ({
+      work,
+      currentTrack,
+      volume,
+      muted,
+      drawerOpen,
+      drawerTab,
+      playTrack,
+      updateWork,
+      togglePlay,
+      playNext,
+      playPrev,
+      skipBy,
+      setVolume: setVolumeState,
+      toggleMute: () => setMuted((m) => !m),
+      setDrawerOpen,
+      openDrawer,
+      setDrawerTab,
+      setAbPointA,
+      setAbPointB,
+      clearAbLoop,
+    }),
+    [
+      work,
+      currentTrack,
+      volume,
+      muted,
+      drawerOpen,
+      drawerTab,
+      playTrack,
+      updateWork,
+      togglePlay,
+      playNext,
+      playPrev,
+      skipBy,
+      openDrawer,
+      setAbPointA,
+      setAbPointB,
+      clearAbLoop,
+    ],
+  );
+
   const value: AudioPlayerContextValue = {
     work,
     queue,
@@ -767,6 +900,11 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     preservesPitch,
     stereoPan,
     loopMode,
+    shuffle,
+    toggleShuffle: () => {
+      resetShuffle();
+      setShuffle((v) => !v);
+    },
     abLoop,
     sleepTimer,
     subtitle,
@@ -785,7 +923,7 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     playPrev,
     selectQueueIndex,
     setVolume: setVolumeState,
-    toggleMute: () => setMuted((m) => !m),
+    toggleMute: controls.toggleMute,
     setPlaybackRate: setPlaybackRateState,
     setPreservesPitch: setPreservesPitchState,
     setStereoPan: setStereoPanState,
@@ -793,8 +931,11 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
     setAbPointA,
     setAbPointB,
     clearAbLoop,
-    setSleepMinutes: (mins: number) =>
-      setSleepTimer({ mode: 'minutes', remainingSec: Math.max(60, mins * 60) }),
+    setSleepMinutes: (mins: number) => {
+      const remainingSec = Math.max(60, mins * 60);
+      setSleepDeadline(Date.now() + remainingSec * 1000);
+      setSleepTimer({ mode: 'minutes', remainingSec });
+    },
     setSleepEndOfTrack: () =>
       setSleepTimer({ mode: 'end_of_track', remainingSec: 0 }),
     clearSleepTimer: () => setSleepTimer({ mode: 'off', remainingSec: 0 }),
@@ -811,7 +952,9 @@ export function AudioPlayerProvider({ children }: { children: ReactNode }) {
 
   return (
     <AudioPlayerContext.Provider value={value}>
-      {children}
+      <PlaybackContext.Provider value={controls}>
+        {children}
+      </PlaybackContext.Provider>
     </AudioPlayerContext.Provider>
   );
 }

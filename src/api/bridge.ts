@@ -162,6 +162,9 @@ export async function listenTauriEvent<T>(
 }
 
 export const api = {
+  favoriteKeys: () => callBackend<string[]>('favorite_keys'),
+  setFavorites: (keys: string[], favorite: boolean) =>
+    callBackend<void>('set_favorites', { keys, favorite }),
   listLibraryRoots: () => callBackend<LibraryRoot[]>('list_library_roots'),
 
   addLibraryRoot: (path: string, name?: string) =>

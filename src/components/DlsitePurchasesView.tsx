@@ -30,7 +30,14 @@ import {
   Star,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   api,
   isTauriRuntime,
@@ -50,6 +57,7 @@ import type {
   MediaEntry,
   TextPreview,
   WorkDetail,
+  WorkSummary,
 } from '../types';
 import {
   ageRatingLabel,
@@ -60,15 +68,25 @@ import {
   getSiblingEntriesByKind,
   workTypeLabel,
 } from '../utils/format';
-import { CoverBadges } from './CoverBadges';
+import { usePagination } from '../hooks/usePagination';
+import { Pagination } from './Pagination';
+import { WorkCard } from './WorkCard';
+import { toVirtualWorkDetail } from '../utils/purchase';
+import { useAlbum, audioVersions, preferredVersion } from '../hooks/album';
+import { AlbumTracks } from './AlbumTracks';
+import { FavoriteButton } from './LibraryUI';
+import { Ellipsis } from 'lucide-react';
 import { useContextMenu, type ContextMenuItem } from './ContextMenu';
 
 interface DlsitePurchasesViewProps {
   search: string;
+  onQuickAction: (work: WorkSummary) => void;
+  onSelectPurchase: () => void;
   account: DlsiteAccountStatus;
   settings: AppSettings;
   downloads: Record<string, DownloadTaskState>;
   playingFileId: number | null;
+  playingWorkCode?: string | null;
   focusWorkCode?: string | null;
   refreshSignal?: number;
   onConsumeFocusWorkCode?: () => void;
@@ -98,62 +116,6 @@ interface DlsitePurchasesViewProps {
   onToast: (msg: string, kind?: 'success' | 'error' | 'info') => void;
 }
 
-function toVirtualWorkDetail(
-  purchase: DlsitePurchasedWork,
-  files: MediaEntry[],
-): WorkDetail {
-  return {
-    id: 0,
-    rootId: 0,
-    workCode: purchase.workCode,
-    sourceType: 'dlsite',
-    title: purchase.title,
-    originalTitle: purchase.originalTitle ?? null,
-    titleLocked: purchase.titleLocked,
-    workType: purchase.workType,
-    dlsiteWorkType: purchase.dlsiteWorkType,
-    circleName: purchase.circleName,
-    circleId: purchase.circleId,
-    seriesName: null,
-    ageRating: purchase.ageRating,
-    releaseDate: purchase.releaseDate,
-    coverUrl: purchase.coverUrl || purchase.thumbUrl,
-    sourcePath: `dlsite-play://${purchase.workCode}`,
-    isArchive: false,
-    archiveFormat: null,
-    hasSubtitles: files.some(
-      (f) => f.kind === 'subtitle' || Boolean(f.mountedSubtitlePath),
-    ),
-    audioCount: files.filter((f) => !f.isDir && f.kind === 'audio').length,
-    imageCount: files.filter((f) => !f.isDir && f.kind === 'image').length,
-    pdfCount: files.filter((f) => !f.isDir && f.kind === 'pdf').length,
-    gameExeCount: 0,
-    totalDurationSec: files.reduce((acc, f) => acc + (f.durationSec || 0), 0),
-    totalSizeBytes: purchase.contentSizeBytes,
-    dlsiteRating: purchase.dlsiteRating ?? null,
-    dlsiteReviewCount: purchase.dlsiteReviewCount ?? 0,
-    userRating: 0,
-    progressStatus: 'unplayed',
-    playCount: 0,
-    lastPlayedAt: null,
-    lastTrackId: null,
-    lastPositionSec: 0,
-    metadataScraped: Boolean(purchase.metadataFetched),
-    createdAt: purchase.purchasedAt || '',
-    updatedAt: purchase.updatedAt || '',
-    cvs: purchase.cvs,
-    tags: purchase.tags,
-    collections: [],
-    description: purchase.description ?? null,
-    notes: '',
-    launchTarget: null,
-    sampleImages: [],
-    illustrators: purchase.illustrators ?? [],
-    scenarios: purchase.scenarios ?? [],
-    files,
-  };
-}
-
 function downloadStatusText(st: DownloadTaskState['status']): string {
   switch (st) {
     case 'queued':
@@ -177,10 +139,13 @@ function downloadStatusText(st: DownloadTaskState['status']): string {
 
 export function DlsitePurchasesView({
   search,
+  onQuickAction,
+  onSelectPurchase,
   account,
   settings,
   downloads,
   playingFileId,
+  playingWorkCode,
   focusWorkCode,
   refreshSignal,
   onConsumeFocusWorkCode,
@@ -197,9 +162,11 @@ export function DlsitePurchasesView({
   onDownloadStarted,
   onToast,
 }: DlsitePurchasesViewProps) {
-  const [workType, setWorkType] = useState('audio');
+  const [workType, setWorkType] = useState('all');
   const { openMenu } = useContextMenu();
-  const [localStatus, setLocalStatus] = useState<'all' | 'local' | 'cloud_only'>('all');
+  const [localStatus, setLocalStatus] = useState<
+    'all' | 'local' | 'cloud_only'
+  >('all');
   const [sortBy, setSortBy] =
     useState<DlsitePurchaseQuery['sortBy']>('purchased_at');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
@@ -221,16 +188,69 @@ export function DlsitePurchasesView({
 
   // Selected purchased work detail / cloud play tree
   const [selected, setSelected] = useState<DlsitePurchasedWork | null>(null);
+  const [tab, setTab] = useState<'tracks' | 'files' | 'about'>('tracks');
   const [playTree, setPlayTree] = useState<DlsitePlayTreeResponse | null>(null);
   const [loadingTree, setLoadingTree] = useState(false);
-  const [expandedPaths, setExpandedPaths] = useState<Record<string, boolean>>({});
+  const [expandedPaths, setExpandedPaths] = useState<Record<string, boolean>>(
+    {},
+  );
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState('');
   const [savingTitle, setSavingTitle] = useState(false);
   const [fetchingMetadata, setFetchingMetadata] = useState(false);
   const [descExpanded, setDescExpanded] = useState(false);
 
+  const page = usePagination(
+    JSON.stringify([search, workType, localStatus, sortBy, sortDir]),
+    1000,
+  );
+  const { limit, offset, clamp } = page;
+  const listRequest = useRef(0);
+  const treeRequest = useRef(0);
+  const activeCode = useRef<string | null>(null);
+  const view = useRef<HTMLDivElement>(null);
+  const previousSearch = useRef(search);
+  const listPosition = useRef<{ top: number; code: string } | null>(null);
+  const closeDetail = useCallback(() => {
+    treeRequest.current++;
+    activeCode.current = null;
+    setSelected(null);
+    setEditingTitle(false);
+    setPlayTree(null);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (previousSearch.current === search) return;
+    previousSearch.current = search;
+    listPosition.current = null;
+    closeDetail();
+  }, [search, closeDetail]);
+
+  const detailCode = selected?.workCode;
+  const positionedCode = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    const pane = view.current?.closest('.content-scroll');
+    if (!pane) return;
+    if (detailCode && positionedCode.current !== detailCode) {
+      pane.scrollTop = 0;
+      view.current?.querySelector('button')?.focus({ preventScroll: true });
+    } else if (!detailCode && !loadingList && listPosition.current) {
+      const { top, code } = listPosition.current;
+      pane.scrollTop = top;
+      const target = Array.from(
+        pane.querySelectorAll<HTMLElement>('[data-work-code]'),
+      ).find((el) => el.dataset.workCode === code);
+      target
+        ?.querySelector<HTMLElement>('.card-detail-link')
+        ?.focus({ preventScroll: true });
+      listPosition.current = null;
+    }
+    positionedCode.current = detailCode;
+  }, [detailCode, loadingList]);
+
+  const [listError, setListError] = useState(false);
   const refreshList = useCallback(async () => {
+    const request = ++listRequest.current;
     setLoadingList(true);
     try {
       const resp = await api.dlsiteListPurchases({
@@ -239,30 +259,43 @@ export function DlsitePurchasesView({
         localStatus,
         sortBy,
         sortDir,
-        limit: 1000,
-        offset: 0,
+        limit,
+        offset,
       });
+      if (request !== listRequest.current) return;
+      clamp(resp.total);
+      setListError(false);
       setItems(resp.items);
       setTotal(resp.total);
       setLocalCount(resp.localCount);
       setCloudOnlyCount(resp.cloudOnlyCount);
       setLastSyncedAt(resp.lastSyncedAt);
-      if (selected) {
-        const refreshed = resp.items.find(
-          (i) => i.workCode === selected.workCode,
-        );
-        if (refreshed) setSelected(refreshed);
-      }
+      setSelected((prev) =>
+        prev
+          ? (resp.items.find((item) => item.workCode === prev.workCode) ?? prev)
+          : null,
+      );
+      return resp;
     } catch (e) {
+      if (request !== listRequest.current) return;
+      setItems([]);
+      setTotal(0);
+      setListError(true);
       onToast(`加载已购列表失败：${String(e)}`, 'error');
     } finally {
-      setLoadingList(false);
+      if (request === listRequest.current) setLoadingList(false);
     }
-  }, [search, workType, localStatus, sortBy, sortDir, onToast, selected?.workCode]);
-
-  useEffect(() => {
-    void refreshList();
-  }, [search, workType, localStatus, sortBy, sortDir, account.loggedIn, account.purchaseCount, refreshSignal]);
+  }, [
+    search,
+    workType,
+    localStatus,
+    sortBy,
+    sortDir,
+    onToast,
+    limit,
+    offset,
+    clamp,
+  ]);
 
   // Refresh list when any download completes
   const completedKeys = useMemo(
@@ -275,10 +308,23 @@ export function DlsitePurchasesView({
     [downloads],
   );
   useEffect(() => {
-    if (completedKeys) {
-      void refreshList();
-    }
-  }, [completedKeys]);
+    void refreshList();
+  }, [
+    refreshList,
+    account.loggedIn,
+    account.purchaseCount,
+    refreshSignal,
+    completedKeys,
+  ]);
+
+  useEffect(() => {
+    const invalidate = () => {
+      listRequest.current++;
+      treeRequest.current++;
+      activeCode.current = null;
+    };
+    return invalidate;
+  }, []);
 
   const loadPlayTree = useCallback(
     async (purchase: DlsitePurchasedWork) => {
@@ -286,15 +332,22 @@ export function DlsitePurchasesView({
         onToast('请先登录 DLsite 账号再读取云端文件', 'info');
         return;
       }
+      if (activeCode.current !== purchase.workCode) return;
+      const request = ++treeRequest.current;
       setLoadingTree(true);
       try {
         const tree = await api.dlsiteGetPlayFiles(purchase.workCode);
+        if (request !== treeRequest.current) return;
+        if (tree.workCode.toUpperCase() !== purchase.workCode.toUpperCase()) {
+          throw new Error('返回的文件清单不属于当前作品');
+        }
         setPlayTree(tree);
       } catch (e) {
+        if (request !== treeRequest.current) return;
         onToast(`获取云端文件清单失败：${String(e)}`, 'error');
         setPlayTree(null);
       } finally {
-        setLoadingTree(false);
+        if (request === treeRequest.current) setLoadingTree(false);
       }
     },
     [account.loggedIn, onToast],
@@ -302,7 +355,16 @@ export function DlsitePurchasesView({
 
   const handleOpenDetail = useCallback(
     (purchase: DlsitePurchasedWork, startRename = false) => {
+      onSelectPurchase();
+      const pane = view.current?.closest('.content-scroll');
+      if (pane && !activeCode.current) {
+        listPosition.current = { top: pane.scrollTop, code: purchase.workCode };
+      }
+      activeCode.current = purchase.workCode;
+      treeRequest.current++;
+      setLoadingTree(false);
       setSelected(purchase);
+      setTab('tracks');
       setPlayTree(null);
       setExpandedPaths({});
       setEditingTitle(startRename);
@@ -312,7 +374,7 @@ export function DlsitePurchasesView({
         void loadPlayTree(purchase);
       }
     },
-    [account.loggedIn, loadPlayTree],
+    [account.loggedIn, loadPlayTree, onSelectPurchase],
   );
 
   const handleSaveCloudTitle = async (
@@ -351,26 +413,9 @@ export function DlsitePurchasesView({
         const res = await api.scrapeDlsitePurchaseMetadata(workCode);
         onToast(res.message, res.success ? 'success' : 'error');
         if (res.success) {
-          const resp = await api.dlsiteListPurchases({
-            search: search.trim() || undefined,
-            workType: workType !== 'all' ? workType : undefined,
-            localStatus,
-            sortBy,
-            sortDir,
-            limit: 1000,
-            offset: 0,
-          });
-          setItems(resp.items);
-          setTotal(resp.total);
-          setLocalCount(resp.localCount);
-          setCloudOnlyCount(resp.cloudOnlyCount);
-          setLastSyncedAt(resp.lastSyncedAt);
-          const refreshed = resp.items.find((i) => i.workCode === workCode);
-          if (refreshed) {
-            setSelected((prev) =>
-              prev && prev.workCode === workCode ? refreshed : prev,
-            );
-          } else {
+          const resp = await refreshList();
+          if (!resp) return;
+          if (!resp.items.some((i) => i.workCode === workCode)) {
             const exactResp = await api.dlsiteListPurchases({
               search: workCode,
               workType: 'all',
@@ -395,15 +440,7 @@ export function DlsitePurchasesView({
         setFetchingMetadata(false);
       }
     },
-    [
-      localStatus,
-      onLibraryChanged,
-      onToast,
-      search,
-      sortBy,
-      sortDir,
-      workType,
-    ],
+    [refreshList, onLibraryChanged, onToast],
   );
 
   // Open a specific cloud work directly when navigated from Library / Search / Home
@@ -490,6 +527,8 @@ export function DlsitePurchasesView({
     try {
       const status = await api.dlsiteLogout();
       onAccountChange(status);
+      treeRequest.current++;
+      setLoadingTree(false);
       setPlayTree(null);
       onToast('已退出 DLsite 登录（已同步的缓存列表保留供离线查阅）', 'info');
     } catch (e) {
@@ -653,7 +692,7 @@ export function DlsitePurchasesView({
         picked,
       );
       setPlayTree((prev) =>
-        prev
+        prev && prev.workCode === purchase.workCode
           ? {
               ...prev,
               files: prev.files.map((f) =>
@@ -684,7 +723,7 @@ export function DlsitePurchasesView({
         track.virtualPath,
       );
       setPlayTree((prev) =>
-        prev
+        prev && prev.workCode === purchase.workCode
           ? {
               ...prev,
               files: prev.files.map((f) =>
@@ -762,6 +801,8 @@ export function DlsitePurchasesView({
     [downloads],
   );
 
+  const album = useAlbum(playTree?.files ?? []);
+  const activeTab = tab === 'tracks' && !album.tracks.length ? 'files' : tab;
   // --- Detail View for a Selected Purchased Work ---
   if (selected) {
     const files = playTree?.files || [];
@@ -799,7 +840,8 @@ export function DlsitePurchasesView({
 
     const handleOpenEntry = async (entry: MediaEntry) => {
       if (entry.kind === 'audio') {
-        const queue = getSiblingEntriesByKind(files, entry, 'audio');
+        const queue = preferredVersion(audioVersions(files), entry.id)
+          ?.tracks ?? [entry];
         onPlayAudio(virtualWork, entry, queue, 0);
       } else if (entry.kind === 'image') {
         if (entry.isScrambled) {
@@ -847,6 +889,22 @@ export function DlsitePurchasesView({
           <div key={node.virtualPath}>
             <div
               className="tree-row"
+              tabIndex={0}
+              role="button"
+              aria-expanded={open}
+              onKeyDown={(e) => {
+                if (e.target !== e.currentTarget) return;
+                if (['ArrowRight', 'ArrowLeft', 'Enter', ' '].includes(e.key)) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (
+                    e.key === 'Enter' ||
+                    e.key === ' ' ||
+                    open === (e.key === 'ArrowLeft')
+                  )
+                    toggleExpand(node.virtualPath);
+                }
+              }}
               style={{ paddingLeft: `${14 + depth * 20}px` }}
               onClick={() => toggleExpand(node.virtualPath)}
               onContextMenu={(e) =>
@@ -854,7 +912,11 @@ export function DlsitePurchasesView({
                   {
                     id: 'toggle',
                     label: open ? '折叠文件夹' : '展开文件夹',
-                    icon: open ? <Folder size={13} /> : <FolderOpen size={13} />,
+                    icon: open ? (
+                      <Folder size={13} />
+                    ) : (
+                      <FolderOpen size={13} />
+                    ),
                     onSelect: () => toggleExpand(node.virtualPath),
                   },
                   { type: 'separator', id: 'sep' },
@@ -885,7 +947,8 @@ export function DlsitePurchasesView({
         );
       }
 
-      const isPlaying = playingFileId === entry.id;
+      const isPlaying =
+        playingWorkCode === selected.workCode && playingFileId === entry.id;
       const icon =
         entry.kind === 'audio' ? (
           <Music
@@ -907,6 +970,18 @@ export function DlsitePurchasesView({
           key={entry.id}
           className={`tree-row ${isPlaying ? 'playing' : ''}`}
           style={{ paddingLeft: `${26 + depth * 20}px` }}
+          role="button"
+          tabIndex={0}
+          onKeyDown={(e) => {
+            if (
+              e.target === e.currentTarget &&
+              (e.key === 'Enter' || e.key === ' ')
+            ) {
+              e.preventDefault();
+              e.stopPropagation();
+              void handleOpenEntry(entry);
+            }
+          }}
           onClick={() => void handleOpenEntry(entry)}
           onContextMenu={(e) => {
             const menuItems: ContextMenuItem[] = [
@@ -932,7 +1007,9 @@ export function DlsitePurchasesView({
             if (entry.kind === 'audio' && isTauriRuntime()) {
               menuItems.push({
                 id: 'mount-sub',
-                label: entry.mountedSubtitleName ? '更换外挂字幕' : '挂载外挂字幕',
+                label: entry.mountedSubtitleName
+                  ? '更换外挂字幕'
+                  : '挂载外挂字幕',
                 icon: <FileUp size={13} />,
                 onSelect: () => void handleMountSingleSubtitle(selected, entry),
               });
@@ -967,19 +1044,27 @@ export function DlsitePurchasesView({
           </span>
           <div className="tree-row-meta">
             {entry.isScrambled && (
-              <span className="mini-tag" title="需在官方 Play 窗口查看或下载原包">
+              <span
+                className="mini-tag"
+                title="需在官方 Play 窗口查看或下载原包"
+              >
                 已加密图
               </span>
             )}
             {entry.mountedSubtitleName ? (
-              <span className="pill pill-sub" title={entry.mountedSubtitlePath || ''}>
+              <span
+                className="pill pill-sub"
+                title={entry.mountedSubtitlePath || ''}
+              >
                 已挂: {entry.mountedSubtitleName}
               </span>
             ) : entry.matchedSubtitleId ? (
               <span className="pill pill-sub">云端配字幕</span>
             ) : null}
             {entry.audioFormat && <span>{entry.audioFormat}</span>}
-            {entry.durationSec ? <span>{formatDuration(entry.durationSec)}</span> : null}
+            {entry.durationSec ? (
+              <span>{formatDuration(entry.durationSec)}</span>
+            ) : null}
             <span>{formatBytes(entry.sizeBytes)}</span>
           </div>
           {entry.kind === 'audio' && isTauriRuntime() && (
@@ -1014,49 +1099,52 @@ export function DlsitePurchasesView({
     };
 
     return (
-      <div className="detail-wrap">
+      <div className="detail-wrap" ref={view}>
         <div className="detail-topbar">
-          <button
-            type="button"
-            className="btn"
-            onClick={() => {
-              setSelected(null);
-              setEditingTitle(false);
-            }}
-          >
+          <button type="button" className="btn" onClick={closeDetail}>
             <ArrowLeft size={15} />
             返回已购列表
           </button>
 
-          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-            <button
-              type="button"
-              className="btn"
-              disabled={fetchingMetadata}
-              onClick={() => void handleFetchCloudMetadata(selected.workCode)}
+          <details className="manage-work">
+            <summary aria-label="更多作品操作">
+              <Ellipsis size={20} />
+            </summary>
+            <div
+              className="popover-menu"
+              onClick={(e) => {
+                e.currentTarget.closest('details')!.open = false;
+              }}
             >
-              <CloudDownload size={14} />
-              {fetchingMetadata ? '获取中...' : '获取 DLsite 资料'}
-            </button>
-            <button
-              type="button"
-              className="btn"
-              onClick={() => void api.dlsiteOpenPlayWindow(selected.workCode)}
-            >
-              <ExternalLink size={14} />
-              DLsite Play 窗口
-            </button>
-            <button
-              type="button"
-              className="btn"
-              onClick={() =>
-                void api.openExternalUrl(dlsiteWorkUrl(selected.workCode))
-              }
-            >
-              <ExternalLink size={14} />
-              商品原页
-            </button>
-          </div>
+              <button
+                type="button"
+                className="btn"
+                disabled={fetchingMetadata}
+                onClick={() => void handleFetchCloudMetadata(selected.workCode)}
+              >
+                <CloudDownload size={14} />
+                {fetchingMetadata ? '获取中...' : '获取 DLsite 资料'}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => void api.dlsiteOpenPlayWindow(selected.workCode)}
+              >
+                <ExternalLink size={14} />
+                DLsite Play 窗口
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() =>
+                  void api.openExternalUrl(dlsiteWorkUrl(selected.workCode))
+                }
+              >
+                <ExternalLink size={14} />
+                商品原页
+              </button>
+            </div>
+          </details>
         </div>
 
         <section className="detail-hero">
@@ -1074,28 +1162,6 @@ export function DlsitePurchasesView({
                   </div>
                 </div>
               )}
-            </div>
-            <div className="detail-quick-stats">
-              <div className="stat-tile">
-                <span className="stat-tile-label">体积</span>
-                <span className="stat-tile-value">
-                  {selected.contentSizeBytes > 0
-                    ? formatBytes(selected.contentSizeBytes)
-                    : '-'}
-                </span>
-              </div>
-              <div className="stat-tile">
-                <span className="stat-tile-label">购买日</span>
-                <span className="stat-tile-value">
-                  {selected.purchasedAt || '-'}
-                </span>
-              </div>
-              <div className="stat-tile">
-                <span className="stat-tile-label">已挂字幕</span>
-                <span className="stat-tile-value">
-                  {selected.mountedSubtitleCount}
-                </span>
-              </div>
             </div>
           </div>
 
@@ -1130,7 +1196,11 @@ export function DlsitePurchasesView({
               {selected.dlsiteRating != null && selected.dlsiteRating > 0 && (
                 <span
                   className="mini-tag"
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: '3px' }}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '3px',
+                  }}
                 >
                   <Star size={11} fill="currentColor" color="var(--amber)" />
                   {selected.dlsiteRating.toFixed(2)}
@@ -1266,9 +1336,10 @@ export function DlsitePurchasesView({
                     className="meta-values"
                     style={{ color: 'var(--text-secondary)' }}
                   >
-                    {selected.illustrators && selected.illustrators.length > 0 && (
-                      <span>插画：{selected.illustrators.join(' / ')}</span>
-                    )}
+                    {selected.illustrators &&
+                      selected.illustrators.length > 0 && (
+                        <span>插画：{selected.illustrators.join(' / ')}</span>
+                      )}
                     {selected.scenarios && selected.scenarios.length > 0 && (
                       <span>剧本：{selected.scenarios.join(' / ')}</span>
                     )}
@@ -1289,46 +1360,17 @@ export function DlsitePurchasesView({
               )}
             </div>
 
-            {selected.description && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                <p
-                  className="detail-description"
-                  style={
-                    !descExpanded && selected.description.length > 260
-                      ? {
-                          display: '-webkit-box',
-                          WebkitLineClamp: 4,
-                          WebkitBoxOrient: 'vertical',
-                          overflow: 'hidden',
-                        }
-                      : undefined
-                  }
-                >
-                  {selected.description}
-                </p>
-                {selected.description.length > 260 && (
-                  <div>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      onClick={() => setDescExpanded((v) => !v)}
-                    >
-                      {descExpanded ? '收起简介' : '展开全部简介'}
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-
             <div className="detail-controls-bar">
               {audioFiles.length > 0 && (
                 <button
                   type="button"
                   className="btn btn-primary"
-                  onClick={() => onPlayAudio(virtualWork, audioFiles[0], audioFiles, 0)}
+                  onClick={() =>
+                    onPlayAudio(virtualWork, album.resume, album.tracks, 0)
+                  }
                 >
                   <Play size={15} fill="currentColor" />
-                  云端在线播放 ({audioFiles.length} 轨)
+                  云端在线播放 ({album.tracks.length} 轨)
                 </button>
               )}
               {pdfFiles.length > 0 && (
@@ -1378,137 +1420,264 @@ export function DlsitePurchasesView({
                     : '下载到本地库'}
                 </button>
               )}
-
-              {isTauriRuntime() && audioFiles.length > 0 && (
-                <>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => void handleBatchMountFolder(selected)}
-                  >
-                    <FolderUp size={14} />
-                    挂载字幕文件夹
-                  </button>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => void handleBatchMountFiles(selected)}
-                  >
-                    <FileUp size={14} />
-                    批量选字幕
-                  </button>
-                </>
-              )}
+              <FavoriteButton work={selected} withText className="btn" />
             </div>
           </div>
         </section>
 
-        {/* Cloud Play File Tree */}
-        <div className="tree-panel">
-          <div className="tree-toolbar">
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <Cloud size={15} color="var(--slate-blue)" />
-              <strong style={{ fontSize: '13.5px' }}>
-                DLsite Play 云端文件清单
-              </strong>
-              {playTree?.revision && (
-                <span className="mini-tag">rev {playTree.revision}</span>
-              )}
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              {dirPaths.length > 0 && (
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={toggleExpandAll}
-                >
-                  {allDirsExpanded ? '全部折叠' : '全部展开'}
-                </button>
-              )}
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={loadingTree}
-                onClick={() => void loadPlayTree(selected)}
+        <div className="album-tabs">
+          {album.tracks.length > 0 && (
+            <button
+              aria-pressed={activeTab === 'tracks'}
+              onClick={() => setTab('tracks')}
+            >
+              音轨
+            </button>
+          )}
+          <button
+            aria-pressed={activeTab === 'about'}
+            onClick={() => setTab('about')}
+          >
+            作品介绍
+          </button>
+          <button
+            aria-pressed={activeTab === 'files'}
+            onClick={() => setTab('files')}
+          >
+            文件
+          </button>
+        </div>
+        {activeTab === 'about' && (
+          <section className="album-about">
+            <p>
+              {selected.purchasedAt} · {formatBytes(selected.contentSizeBytes)}{' '}
+              · 已挂载 {selected.mountedSubtitleCount} 条字幕
+            </p>
+            {selected.description && (
+              <div
+                style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}
               >
-                <RefreshCw size={13} />
-                刷新清单
-              </button>
-            </div>
+                <p
+                  className="detail-description"
+                  style={
+                    !descExpanded && selected.description.length > 260
+                      ? {
+                          display: '-webkit-box',
+                          WebkitLineClamp: 4,
+                          WebkitBoxOrient: 'vertical',
+                          overflow: 'hidden',
+                        }
+                      : undefined
+                  }
+                >
+                  {selected.description}
+                </p>
+                {selected.description.length > 260 && (
+                  <div>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => setDescExpanded((v) => !v)}
+                    >
+                      {descExpanded ? '收起简介' : '展开全部简介'}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+        )}
+        {isTauriRuntime() && audioFiles.length > 0 && activeTab !== 'about' && (
+          <div className="mount-cloud">
+            <button
+              className="btn btn-sm"
+              onClick={() => void handleBatchMountFiles(selected)}
+            >
+              <FileUp size={14} />
+              批量选择字幕
+            </button>
+            <button
+              className="btn btn-sm"
+              onClick={() => void handleBatchMountFolder(selected)}
+            >
+              <FolderUp size={14} />
+              挂载字幕文件夹
+            </button>
           </div>
-
-          <div className="tree-list">
-            {loadingTree ? (
-              <div className="empty-state" style={{ minHeight: '160px' }}>
-                <p>正在拉取 DLsite Play 文件树与授权令牌...</p>
+        )}
+        {activeTab === 'tracks' && (
+          <AlbumTracks
+            album={album}
+            files={files}
+            playingId={
+              playingWorkCode === selected.workCode ? playingFileId : null
+            }
+            onPlay={(t) => onPlayAudio(virtualWork, t, album.tracks, 0)}
+            onMore={(e, t) =>
+              openMenu(e, [
+                {
+                  id: 'play',
+                  label: '播放音轨',
+                  onSelect: () => onPlayAudio(virtualWork, t, album.tracks, 0),
+                },
+                {
+                  id: 'mount',
+                  label: '挂载字幕',
+                  onSelect: () => void handleMountSingleSubtitle(selected, t),
+                },
+                ...(t.mountedSubtitlePath
+                  ? [
+                      {
+                        id: 'unmount',
+                        label: '解除挂载',
+                        onSelect: () =>
+                          void handleUnmountSingleSubtitle(selected, t),
+                      },
+                    ]
+                  : []),
+              ])
+            }
+          />
+        )}
+        {activeTab === 'files' && (
+          <div className="tree-panel">
+            <div className="tree-toolbar">
+              <div
+                style={{ display: 'flex', alignItems: 'center', gap: '8px' }}
+              >
+                <Cloud size={15} color="var(--slate-blue)" />
+                <strong style={{ fontSize: '13.5px' }}>
+                  DLsite Play 云端文件清单
+                </strong>
+                {playTree?.revision && (
+                  <span className="mini-tag">rev {playTree.revision}</span>
+                )}
               </div>
-            ) : !account.loggedIn ? (
-              <div className="empty-state" style={{ minHeight: '160px' }}>
-                <p>当前未登录，请先返回列表页登录 DLsite 账号后在线播放。</p>
-              </div>
-            ) : playTree && !playTree.playable ? (
-              <div className="empty-state" style={{ minHeight: '160px' }}>
-                <p>{playTree.message || '该作品暂不支持在线直读'}</p>
-                <div style={{ display: 'flex', gap: '8px', marginTop: '8px' }}>
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    onClick={() => void handleStartDownload(selected)}
-                  >
-                    <Download size={13} />
-                    下载到本地库
-                  </button>
+              <div
+                style={{ display: 'flex', alignItems: 'center', gap: '8px' }}
+              >
+                {dirPaths.length > 0 && (
                   <button
                     type="button"
                     className="btn btn-sm"
-                    onClick={() => void api.dlsiteOpenPlayWindow(selected.workCode)}
+                    onClick={toggleExpandAll}
                   >
-                    <ExternalLink size={13} />
-                    在 DLsite Play 窗口打开
+                    {allDirsExpanded ? '全部折叠' : '全部展开'}
                   </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={loadingTree}
+                  onClick={() => void loadPlayTree(selected)}
+                >
+                  <RefreshCw size={13} />
+                  刷新清单
+                </button>
+              </div>
+            </div>
+
+            <div className="tree-list">
+              {loadingTree ? (
+                <div className="empty-state" style={{ minHeight: '160px' }}>
+                  <p>正在拉取 DLsite Play 文件树与授权令牌...</p>
                 </div>
-              </div>
-            ) : treeNodes.length === 0 ? (
-              <div className="empty-state" style={{ minHeight: '160px' }}>
-                <p>云端清单为空。</p>
-              </div>
-            ) : (
-              treeNodes.map((n) => renderNode(n, 0))
-            )}
+              ) : !account.loggedIn ? (
+                <div className="empty-state" style={{ minHeight: '160px' }}>
+                  <p>当前未登录，请先返回列表页登录 DLsite 账号后在线播放。</p>
+                </div>
+              ) : playTree && !playTree.playable ? (
+                <div className="empty-state" style={{ minHeight: '160px' }}>
+                  <p>{playTree.message || '该作品暂不支持在线直读'}</p>
+                  <div
+                    style={{ display: 'flex', gap: '8px', marginTop: '8px' }}
+                  >
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() => void handleStartDownload(selected)}
+                    >
+                      <Download size={13} />
+                      下载到本地库
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() =>
+                        void api.dlsiteOpenPlayWindow(selected.workCode)
+                      }
+                    >
+                      <ExternalLink size={13} />在 DLsite Play 窗口打开
+                    </button>
+                  </div>
+                </div>
+              ) : treeNodes.length === 0 ? (
+                <div className="empty-state" style={{ minHeight: '160px' }}>
+                  <p>云端清单为空。</p>
+                </div>
+              ) : (
+                treeNodes.map((n) => renderNode(n, 0))
+              )}
+            </div>
           </div>
-        </div>
+        )}
       </div>
     );
   }
 
   // --- Main Purchased Works Overview ---
   return (
-    <div className="dlsite-view">
+    <div className="dlsite-view" ref={view}>
+      <h1 className="purchase-title">DLsite 已购</h1>
       {/* Account & Sync Banner */}
       <section className="dlsite-auth-card">
         <div className="dlsite-auth-top">
           <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-            <div className={`dlsite-status-badge ${account.loggedIn ? 'on' : ''}`}>
+            <div
+              className={`dlsite-status-badge ${account.loggedIn ? 'on' : ''}`}
+            >
               <Cloud size={18} />
             </div>
             <div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '8px',
+                  flexWrap: 'wrap',
+                }}
+              >
                 <h2 style={{ margin: 0, fontSize: '16px' }}>
                   {account.loggedIn ? '已连接 DLsite 账号' : '登录 DLsite 账号'}
                 </h2>
                 {account.loggedIn && account.customerId && (
-                  <span className="pill pill-code">ID: {account.customerId}</span>
+                  <span className="pill pill-code">
+                    ID: {account.customerId}
+                  </span>
                 )}
               </div>
-              <div style={{ fontSize: '12.5px', color: 'var(--text-tertiary)', marginTop: '2px' }}>
+              <div
+                style={{
+                  fontSize: '12.5px',
+                  color: 'var(--text-tertiary)',
+                  marginTop: '2px',
+                }}
+              >
                 {account.loggedIn
-                  ? `已同步 ${total} / 全部 ${localCount + cloudOnlyCount} 部已购（本地已有 ${localCount} · 仅云端 ${cloudOnlyCount}）${lastSyncedAt ? ` · 上次同步 ${lastSyncedAt.slice(0, 16).replace('T', ' ')}` : ''}`
+                  ? `当前匹配 ${total} / 全部 ${localCount + cloudOnlyCount} 部已购（本地已有 ${localCount} · 仅云端 ${cloudOnlyCount}）${lastSyncedAt ? ` · 上次同步 ${lastSyncedAt.slice(0, 16).replace('T', ' ')}` : ''}`
                   : '使用内置 WebView 登录窗口完成验证（支持二步验证 / 人机验证，不保存明文密码）。'}
               </div>
             </div>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '8px',
+              flexWrap: 'wrap',
+            }}
+          >
             {account.loggedIn ? (
               <>
                 <button
@@ -1580,12 +1749,22 @@ export function DlsitePurchasesView({
           <div className="dlsite-cookie-box">
             <textarea
               className="textarea-field"
-              style={{ minHeight: '72px', fontFamily: 'var(--font-mono)', fontSize: '12px' }}
+              style={{
+                minHeight: '72px',
+                fontFamily: 'var(--font-mono)',
+                fontSize: '12px',
+              }}
               placeholder="从浏览器开发者工具复制 dlsite.com / play.dlsite.com 的完整 Cookie 请求头粘贴到此处..."
               value={cookieInput}
               onChange={(e) => setCookieInput(e.target.value)}
             />
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'flex-end',
+                gap: '8px',
+              }}
+            >
               <button
                 type="button"
                 className="btn btn-sm"
@@ -1609,37 +1788,59 @@ export function DlsitePurchasesView({
       {/* Active Downloads Panel */}
       {activeDownloadList.length > 0 && (
         <section className="dlsite-downloads-card">
-          <div style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--text-secondary)' }}>
+          <div
+            style={{
+              fontSize: '12.5px',
+              fontWeight: 600,
+              color: 'var(--text-secondary)',
+            }}
+          >
             下载队列 ({activeDownloadList.length})
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
             {activeDownloadList.map((dl) => {
               const pct =
                 dl.totalBytes && dl.totalBytes > 0
-                  ? Math.min(100, Math.round((dl.downloadedBytes / dl.totalBytes) * 100))
+                  ? Math.min(
+                      100,
+                      Math.round((dl.downloadedBytes / dl.totalBytes) * 100),
+                    )
                   : null;
               return (
                 <div key={dl.workCode} className="dl-row">
                   <div className="dl-row-info">
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '8px',
+                      }}
+                    >
                       <span className="pill pill-code">{dl.workCode}</span>
                       <span style={{ fontWeight: 600, fontSize: '13px' }}>
                         {dl.title}
                       </span>
                       <span className="mini-tag">
                         {downloadStatusText(dl.status)}
-                        {dl.totalParts > 1 ? ` (${dl.partIndex}/${dl.totalParts})` : ''}
+                        {dl.totalParts > 1
+                          ? ` (${dl.partIndex}/${dl.totalParts})`
+                          : ''}
                       </span>
                     </div>
                     <div className="dl-progress-track">
                       <div
                         className="dl-progress-fill"
                         style={{
-                          width: `${dl.status === 'completed' ? 100 : pct ?? 15}%`,
+                          width: `${dl.status === 'completed' ? 100 : (pct ?? 15)}%`,
                         }}
                       />
                     </div>
-                    <div style={{ fontSize: '11.5px', color: 'var(--text-tertiary)' }}>
+                    <div
+                      style={{
+                        fontSize: '11.5px',
+                        color: 'var(--text-tertiary)',
+                      }}
+                    >
                       {dl.error
                         ? dl.error
                         : `${formatBytes(dl.downloadedBytes)}${dl.totalBytes ? ` / ${formatBytes(dl.totalBytes)}` : ''}${dl.speedBps > 0 ? ` · ${formatBytes(dl.speedBps)}/s` : ''}${dl.currentFile ? ` · ${dl.currentFile}` : ''}`}
@@ -1654,11 +1855,14 @@ export function DlsitePurchasesView({
                       >
                         打开本地作品
                       </button>
-                    ) : dl.status === 'downloading' || dl.status === 'resolving' ? (
+                    ) : dl.status === 'downloading' ||
+                      dl.status === 'resolving' ? (
                       <button
                         type="button"
                         className="btn btn-sm"
-                        onClick={() => void api.dlsiteCancelDownload(dl.workCode)}
+                        onClick={() =>
+                          void api.dlsiteCancelDownload(dl.workCode)
+                        }
                       >
                         <Square size={12} />
                         取消
@@ -1674,7 +1878,11 @@ export function DlsitePurchasesView({
 
       {/* Filter & Sort Sub-Toolbar (uses unified topbar search) */}
       <div className="dlsite-subtoolbar">
-        <div className="segmented-control" role="tablist" aria-label="本地状态筛选">
+        <div
+          className="segmented-control"
+          role="tablist"
+          aria-label="本地状态筛选"
+        >
           {(
             [
               ['all', `全部 (${localCount + cloudOnlyCount})`],
@@ -1695,7 +1903,14 @@ export function DlsitePurchasesView({
           ))}
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            flexWrap: 'wrap',
+          }}
+        >
           <select
             aria-label="类型筛选"
             className="select-control"
@@ -1736,9 +1951,24 @@ export function DlsitePurchasesView({
         <div className="empty-state">
           <p>正在加载已购作品...</p>
         </div>
+      ) : listError ? (
+        <div className="empty-state" role="alert">
+          <p>加载已购作品失败</p>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => void refreshList()}
+          >
+            重试
+          </button>
+        </div>
       ) : items.length === 0 ? (
         <div className="empty-state">
-          <h3>{account.loggedIn ? '暂无已购作品缓存' : '登录并同步以浏览 DLsite 已购作品'}</h3>
+          <h3>
+            {account.loggedIn
+              ? '暂无已购作品缓存'
+              : '登录并同步以浏览 DLsite 已购作品'}
+          </h3>
           <p>
             {account.loggedIn
               ? '点击上方「同步已购列表」从 DLsite Play 拉取你账号下的全部已购作品。'
@@ -1748,116 +1978,30 @@ export function DlsitePurchasesView({
       ) : (
         <div className="work-grid">
           {items.map((item) => {
-            const dl = downloads[item.workCode];
-            const isDownloading =
-              dl &&
-              (dl.status === 'queued' ||
-                dl.status === 'resolving' ||
-                dl.status === 'downloading' ||
-                dl.status === 'scanning');
+            const work = {
+              ...toVirtualWorkDetail(item, []),
+              id: item.localWorkId || 0,
+              isCloudOnly: !item.localWorkId,
+              isDownloaded: !!item.localWorkId,
+              totalDurationSec: item.localDurationSec || 0,
+            };
             return (
-              <article
+              <WorkCard
                 key={item.workCode}
-                className="work-card"
-                onClick={() => handleOpenDetail(item)}
+                work={work}
+                viewMode="grid"
+                onOpen={() => handleOpenDetail(item)}
                 onContextMenu={(e) => handleCardContextMenu(e, item)}
-              >
-                <div className="work-cover-wrap">
-                  {item.coverUrl || item.thumbUrl ? (
-                    <img
-                      src={item.coverUrl || item.thumbUrl || ''}
-                      alt={item.title}
-                      className="work-cover-img"
-                      loading="lazy"
-                    />
-                  ) : (
-                    <div className="work-cover-placeholder">
-                      <div className="work-cover-placeholder-code">
-                        {item.workCode}
-                      </div>
-                    </div>
-                  )}
-                  <CoverBadges
-                    workCode={item.workCode}
-                    ageRating={item.ageRating}
-                    isCloudOnly={!item.localWorkId}
-                    totalDurationSec={item.localDurationSec}
-                    isArchive={item.localIsArchive}
-                  />
-                  <button
-                    type="button"
-                    className="card-quick-action"
-                    title="云端播放 / 查看文件"
-                    aria-label={`打开 ${item.title} 云端文件`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleOpenDetail(item);
-                    }}
-                  >
-                    <Play size={16} fill="currentColor" />
-                  </button>
-                </div>
-                <div className="work-card-body">
-                  <h3 className="work-card-title" title={item.title}>
-                    {item.title}
-                  </h3>
-                  <div className="work-card-meta">
-                    <span>{item.circleName || workTypeLabel(item.workType)}</span>
-                  </div>
-                  <div className="dlsite-card-footer">
-                    <span style={{ fontSize: '11.5px', color: 'var(--text-tertiary)' }}>
-                      {item.purchasedAt || formatBytes(item.contentSizeBytes)}
-                      {item.mountedSubtitleCount > 0
-                        ? ` · ${item.mountedSubtitleCount}字幕`
-                        : ''}
-                    </span>
-                    <div style={{ display: 'flex', gap: '5px' }}>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        title="云端播放 / 查看文件"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleOpenDetail(item);
-                        }}
-                      >
-                        <Play size={11} />
-                        播放
-                      </button>
-                      {item.localWorkId ? (
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onOpenLocalWork(item.localWorkId!);
-                          }}
-                        >
-                          <HardDrive size={11} />
-                          本地
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          disabled={Boolean(isDownloading)}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleStartDownload(item);
-                          }}
-                        >
-                          <Download size={11} />
-                          {isDownloading ? '下载中' : '下载'}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              </article>
+                onQuickAction={(w) => {
+                  if (item.localWorkId || account.loggedIn) onQuickAction(w);
+                  else handleOpenDetail(item);
+                }}
+              />
             );
           })}
         </div>
       )}
+      {!loadingList && !listError && <Pagination page={page} total={total} />}
     </div>
   );
 }

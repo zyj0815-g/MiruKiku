@@ -1,3 +1,5 @@
+import { useDialogFocus } from '../hooks/useDialogFocus';
+import { useAppearance } from '../hooks/library';
 import {
   Check,
   CloudDownload,
@@ -20,7 +22,14 @@ import {
   User,
   X,
 } from 'lucide-react';
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { api, isTauriRuntime, pickDirectoryPath } from '../api/bridge';
 import type {
   AppSettings,
@@ -109,6 +118,8 @@ export function SettingsModal({
   onCancelMetadataFetch,
   onClose,
 }: SettingsModalProps) {
+  const { options, change } = useAppearance();
+  const initialAppearance = useRef(options);
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [searchQuery, setSearchQuery] = useState('');
   const [draft, setDraft] = useState<AppSettings>({
@@ -137,6 +148,12 @@ export function SettingsModal({
   const [cacheMessage, setCacheMessage] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
   const savedRef = useRef(false);
+  useEffect(() => {
+    const original = initialAppearance.current;
+    return () => {
+      if (!savedRef.current) change(original, true);
+    };
+  }, [change]);
   const closingRef = useRef(false);
   const closeTimerRef = useRef<number | null>(null);
 
@@ -172,18 +189,12 @@ export function SettingsModal({
     };
   }, []);
 
-  // Close on Escape when not actively recording a shortcut
-  useEffect(() => {
-    if (recording) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        requestClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [recording, requestClose]);
+  const dialog = useDialogFocus({
+    initial: '.settings-search-input',
+    onEscape: () => {
+      if (!recording && !saving) requestClose();
+    },
+  });
 
   // Media Library Roots immediate management state
   const [manualPath, setManualPath] = useState('');
@@ -191,10 +202,11 @@ export function SettingsModal({
   const [mediaBusy, setMediaBusy] = useState<string | null>(null);
   const [scanReports, setScanReports] = useState<ScanReport[]>([]);
 
-  // Sync initialTab if changed while open
-  useEffect(() => {
+  const [openedTab, setOpenedTab] = useState(initialTab);
+  if (initialTab !== openedTab) {
+    setOpenedTab(initialTab);
     setTab(initialTab);
-  }, [initialTab]);
+  }
 
   // Live key capture when user clicks a shortcut pill to rebind
   useEffect(() => {
@@ -335,6 +347,7 @@ export function SettingsModal({
           return;
         }
       }
+      change(options);
       requestClose();
     } catch (e) {
       savedRef.current = false;
@@ -601,6 +614,67 @@ export function SettingsModal({
     </div>
   );
 
+  const renderLayout = () => (
+    <>
+      {(
+        [
+          [
+            'density',
+            '封面密度',
+            [
+              ['large', '大封面'],
+              ['standard', '标准'],
+              ['compact', '紧凑'],
+            ],
+          ],
+          [
+            'dock',
+            '播放栏',
+            [
+              ['fixed', '固定播放栏'],
+              ['capsule', '悬浮胶囊'],
+            ],
+          ],
+          [
+            'showCode',
+            '作品号',
+            [
+              [false, '悬停显示'],
+              [true, '始终显示'],
+            ],
+          ],
+          [
+            'oled',
+            '深色背景',
+            [
+              [false, '深灰'],
+              [true, '纯黑'],
+            ],
+          ],
+        ] as const
+      ).map(([key, label, choices]) => (
+        <div className="settings-row" key={key}>
+          <span className="settings-row-label">{label}</span>
+          <div className="segmented-control" role="group" aria-label={label}>
+            {choices.map(([value, name]) => (
+              <button
+                type="button"
+                key={name}
+                aria-pressed={options[key] === value}
+                className={
+                  'segment-btn ' + (options[key] === value ? 'active' : '')
+                }
+                onClick={() => change({ [key]: value }, true)}
+              >
+                {name}
+              </button>
+            ))}
+          </div>
+        </div>
+      ))}
+    </>
+  );
+
   const renderGlassRow = () => (
     <div className="settings-row">
       <div className="settings-row-info">
@@ -644,8 +718,7 @@ export function SettingsModal({
           aria-label="预设配色"
         >
           {ACCENT_PRESETS.map((preset) => {
-            const selected =
-              normalizedDraftAccent === normalizeHex(preset.hex);
+            const selected = normalizedDraftAccent === normalizeHex(preset.hex);
             return (
               <button
                 key={preset.hex}
@@ -931,8 +1004,7 @@ export function SettingsModal({
               <div key={r.id} className="settings-root-item">
                 <div className="settings-root-meta">
                   <div className="settings-row-label">
-                    {r.name}{' '}
-                    <span className="nav-count">{r.workCount} 部</span>
+                    {r.name} <span className="nav-count">{r.workCount} 部</span>
                   </div>
                   <div className="settings-root-path">{r.path}</div>
                 </div>
@@ -1115,7 +1187,9 @@ export function SettingsModal({
     <div className="settings-row">
       <div className="settings-row-info">
         <span className="settings-row-label">启用 Windows 后台全局热键</span>
-        <div className="settings-row-desc">最小化或切到其他窗口也能切歌暂停</div>
+        <div className="settings-row-desc">
+          最小化或切到其他窗口也能切歌暂停
+        </div>
       </div>
       <div className="settings-row-control">
         <button
@@ -1188,13 +1262,23 @@ export function SettingsModal({
           <Fragment key="theme">{renderThemeRow()}</Fragment>,
         );
       }
-      if (
-        matches(['液态玻璃', '玻璃质感', 'glass', '标准', '增强', '外观'])
-      ) {
+      if (matches(['液态玻璃', '玻璃质感', 'glass', '标准', '增强', '外观'])) {
         appearanceRows.push(
           <Fragment key="glass">{renderGlassRow()}</Fragment>,
         );
       }
+      if (
+        matches([
+          '外观',
+          '密度',
+          '封面',
+          '播放栏',
+          '悬浮胶囊',
+          '作品号',
+          '纯黑',
+        ])
+      )
+        appearanceRows.push(<Fragment key="layout">{renderLayout()}</Fragment>);
       if (appearanceRows.length > 0) {
         groups.push({
           key: 'a-mat',
@@ -1235,13 +1319,7 @@ export function SettingsModal({
         );
       }
       if (
-        matches([
-          '手动获取',
-          '获取 dlsite 资料',
-          'dlsite',
-          '补全',
-          '媒体管理',
-        ])
+        matches(['手动获取', '获取 dlsite 资料', 'dlsite', '补全', '媒体管理'])
       ) {
         fetchRows.push(
           <Fragment key="manual-fetch">{renderManualFetchRow()}</Fragment>,
@@ -1315,16 +1393,18 @@ export function SettingsModal({
             <Fragment key="g-toggle">
               {renderGlobalHotkeysToggleRow()}
             </Fragment>,
-            ...(matchedGlobal.length > 0 ? matchedGlobal : GLOBAL_HOTKEY_META).map(
-              (item) =>
-                renderShortcutRow(
-                  'global',
-                  item.id,
-                  item.label,
-                  item.desc,
-                  effectiveGlobalHotkeys[item.id] || '',
-                  !draft.globalHotkeysEnabled,
-                ),
+            ...(matchedGlobal.length > 0
+              ? matchedGlobal
+              : GLOBAL_HOTKEY_META
+            ).map((item) =>
+              renderShortcutRow(
+                'global',
+                item.id,
+                item.label,
+                item.desc,
+                effectiveGlobalHotkeys[item.id] || '',
+                !draft.globalHotkeysEnabled,
+              ),
             ),
           ],
         });
@@ -1405,6 +1485,7 @@ export function SettingsModal({
               <div className="settings-card">
                 {renderThemeRow()}
                 {renderGlassRow()}
+                {renderLayout()}
               </div>
             </section>
 
@@ -1545,6 +1626,11 @@ export function SettingsModal({
 
   return (
     <div
+      ref={dialog}
+      role="dialog"
+      aria-modal="true"
+      aria-label="设置"
+      tabIndex={-1}
       className={`modal-backdrop ${closing ? 'is-closing' : ''}`}
       onClick={() => requestClose()}
     >

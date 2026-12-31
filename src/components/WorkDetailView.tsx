@@ -1,6 +1,7 @@
 import {
   Archive,
   ArrowLeft,
+  Ellipsis,
   Bookmark,
   BookOpen,
   Captions,
@@ -27,6 +28,9 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { FavoriteButton } from './LibraryUI';
+import { useAlbum, audioVersions, preferredVersion } from '../hooks/album';
+import { AlbumTracks } from './AlbumTracks';
 import { useMemo, useState } from 'react';
 import {
   api,
@@ -48,6 +52,7 @@ import {
   formatBytes,
   formatDuration,
   getSiblingEntriesByKind,
+  imageResumeIndex,
   progressStatusLabel,
   workTypeLabel,
 } from '../utils/format';
@@ -103,8 +108,19 @@ export function WorkDetailView({
   onEditMetadata,
   onToast,
 }: WorkDetailViewProps) {
-  const [activeTab, setActiveTab] = useState<'files' | 'gallery' | 'notes'>(
-    'files',
+  const album = useAlbum(work.files, work.lastTrackId);
+  const game = work.workType === 'game';
+  const visual = work.workType === 'comic';
+  const [activeTab, setActiveTab] = useState<
+    'tracks' | 'about' | 'files' | 'gallery' | 'notes'
+  >(
+    game
+      ? 'notes'
+      : visual && work.files.some((f) => f.kind === 'image')
+        ? 'gallery'
+        : !visual && album.tracks.length
+          ? 'tracks'
+          : 'files',
   );
   const [fileFilter, setFileFilter] = useState<
     'all' | 'audio' | 'visual' | 'subtitle' | 'text'
@@ -156,7 +172,8 @@ export function WorkDetailView({
         return f.kind === 'audio' && f.audioFormat === audioFmtFilter;
       }
       if (fileFilter === 'audio') return f.kind === 'audio';
-      if (fileFilter === 'visual') return f.kind === 'image' || f.kind === 'pdf';
+      if (fileFilter === 'visual')
+        return f.kind === 'image' || f.kind === 'pdf';
       if (fileFilter === 'subtitle') return f.kind === 'subtitle';
       if (fileFilter === 'text') return f.kind === 'text';
       return true;
@@ -209,15 +226,18 @@ export function WorkDetailView({
   };
 
   const handlePrimaryPlay = () => {
-    if (audioFiles.length > 0) {
-      const resumeTrack =
-        audioFiles.find((f) => f.id === work.lastTrackId) || audioFiles[0];
-      const queue = getSiblingEntriesByKind(work.files, resumeTrack, 'audio');
-      const resumePos =
-        resumeTrack.id === work.lastTrackId
-          ? work.lastPositionSec
-          : resumeTrack.lastPosition;
-      onPlayAudio(work, resumeTrack, queue, resumePos);
+    if (game) {
+      void handleLaunchGame(work.launchTarget || undefined);
+      return;
+    }
+    if (album.resume && !visual) {
+      const t = album.resume;
+      onPlayAudio(
+        work,
+        t,
+        album.tracks,
+        t.id === work.lastTrackId ? work.lastPositionSec : t.lastPosition,
+      );
       return;
     }
     if (pdfFiles.length > 0) {
@@ -225,12 +245,14 @@ export function WorkDetailView({
       return;
     }
     if (imageFiles.length > 0) {
-      onOpenImageReader(work, imageFiles, 0);
+      onOpenImageReader(
+        work,
+        imageFiles,
+        imageResumeIndex(imageFiles, work.lastTrackId),
+      );
       return;
     }
-    if (work.workType === 'game') {
-      handleLaunchGame(work.launchTarget || undefined);
-    }
+    setActiveTab('files');
   };
 
   const startEditTitle = () => {
@@ -279,7 +301,10 @@ export function WorkDetailView({
 
   const handleScrape = async () => {
     if (!work.workCode) {
-      onToast('该作品没有 RJ/BJ/VJ 编号，请先点击「编辑元数据」填入编号。', 'info');
+      onToast(
+        '该作品没有 RJ/BJ/VJ 编号，请先点击「编辑元数据」填入编号。',
+        'info',
+      );
       onEditMetadata();
       return;
     }
@@ -377,7 +402,8 @@ export function WorkDetailView({
     }
   };
 
-  const workSubtitleKey = work.workCode?.trim().toUpperCase() || `local:${work.id}`;
+  const workSubtitleKey =
+    work.workCode?.trim().toUpperCase() || `local:${work.id}`;
 
   const handleMountLocalSubtitle = async (entry: MediaEntry) => {
     const picked = await pickSubtitlePath();
@@ -429,6 +455,14 @@ export function WorkDetailView({
   };
 
   const handleDeleteWork = async () => {
+    if (
+      !window.confirm(
+        '从媒体库移除《' +
+          work.title +
+          '》？本地文件会保留，个人笔记和进度将被移除。',
+      )
+    )
+      return;
     try {
       await api.deleteWork(work.id);
       onToast('已从媒体库移除记录（本地原文件不受影响）', 'info');
@@ -466,6 +500,22 @@ export function WorkDetailView({
         <div key={node.virtualPath}>
           <div
             className="tree-row"
+            tabIndex={0}
+            role="button"
+            aria-expanded={open}
+            onKeyDown={(e) => {
+              if (e.target !== e.currentTarget) return;
+              if (['ArrowRight', 'ArrowLeft', 'Enter', ' '].includes(e.key)) {
+                e.preventDefault();
+                e.stopPropagation();
+                if (
+                  e.key === 'Enter' ||
+                  e.key === ' ' ||
+                  open === (e.key === 'ArrowLeft')
+                )
+                  toggleExpand(node.virtualPath);
+              }
+            }}
             style={{ paddingLeft: `${14 + depth * 20}px` }}
             onClick={() => toggleExpand(node.virtualPath)}
             onContextMenu={(e) => {
@@ -491,8 +541,7 @@ export function WorkDetailView({
                   id: 'read-dir',
                   label: `阅读此目录 (${folderImages.length}P)`,
                   icon: <BookOpen size={13} />,
-                  onSelect: () =>
-                    onOpenImageReader(work, folderImages, 0),
+                  onSelect: () => onOpenImageReader(work, folderImages, 0),
                 });
               }
               items.push(
@@ -561,7 +610,8 @@ export function WorkDetailView({
     const isPlaying = playingFileId === entry.id;
     const handleFileClick = () => {
       if (entry.kind === 'audio') {
-        const queue = getSiblingEntriesByKind(work.files, entry, 'audio');
+        const queue = preferredVersion(audioVersions(work.files), entry.id)
+          ?.tracks ?? [entry];
         onPlayAudio(work, entry, queue, entry.lastPosition || 0);
       } else if (entry.kind === 'image') {
         const imgs = getSiblingEntriesByKind(work.files, entry, 'image');
@@ -581,7 +631,10 @@ export function WorkDetailView({
 
     const icon =
       entry.kind === 'audio' ? (
-        <Music size={15} color={isPlaying ? 'var(--accent)' : 'var(--text-secondary)'} />
+        <Music
+          size={15}
+          color={isPlaying ? 'var(--accent)' : 'var(--text-secondary)'}
+        />
       ) : entry.kind === 'image' ? (
         <ImageIcon size={15} color="var(--slate-blue)" />
       ) : entry.kind === 'pdf' ? (
@@ -599,6 +652,18 @@ export function WorkDetailView({
         key={entry.id}
         className={`tree-row ${isPlaying ? 'playing' : ''}`}
         style={{ paddingLeft: `${26 + depth * 20}px` }}
+        role="button"
+        tabIndex={0}
+        onKeyDown={(e) => {
+          if (
+            e.target === e.currentTarget &&
+            (e.key === 'Enter' || e.key === ' ')
+          ) {
+            e.preventDefault();
+            e.stopPropagation();
+            handleFileClick();
+          }
+        }}
         onClick={handleFileClick}
         onContextMenu={(e) => {
           const items: ContextMenuItem[] = [
@@ -626,7 +691,9 @@ export function WorkDetailView({
           if (entry.kind === 'audio' && isTauriRuntime()) {
             items.push({
               id: 'mount-sub',
-              label: entry.mountedSubtitleName ? '更换外挂字幕' : '挂载外挂字幕',
+              label: entry.mountedSubtitleName
+                ? '更换外挂字幕'
+                : '挂载外挂字幕',
               icon: <FileUp size={13} />,
               onSelect: () => void handleMountLocalSubtitle(entry),
             });
@@ -675,14 +742,19 @@ export function WorkDetailView({
             </span>
           )}
           {entry.mountedSubtitleName ? (
-            <span className="pill pill-sub" title={entry.mountedSubtitlePath || ''}>
+            <span
+              className="pill pill-sub"
+              title={entry.mountedSubtitlePath || ''}
+            >
               已挂: {entry.mountedSubtitleName}
             </span>
           ) : entry.matchedSubtitleId ? (
             <span className="pill pill-sub">已配字幕</span>
           ) : null}
           {entry.audioFormat && <span>{entry.audioFormat}</span>}
-          {entry.durationSec ? <span>{formatDuration(entry.durationSec)}</span> : null}
+          {entry.durationSec ? (
+            <span>{formatDuration(entry.durationSec)}</span>
+          ) : null}
           {entry.lastPosition > 0 && entry.kind === 'audio' && (
             <span style={{ color: 'var(--amber)' }}>
               续播 {formatDuration(entry.lastPosition)}
@@ -747,54 +819,77 @@ export function WorkDetailView({
     <div className="detail-wrap">
       {/* Top navigation bar */}
       <div className="detail-topbar">
-        <button id="btn-detail-back" type="button" className="btn" onClick={onBack}>
+        <button
+          id="btn-detail-back"
+          type="button"
+          className="btn"
+          onClick={onBack}
+        >
           <ArrowLeft size={15} />
           返回媒体库
         </button>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-          {work.workCode && (
+        <details
+          className="manage-work"
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') e.currentTarget.open = false;
+          }}
+        >
+          <summary aria-label="更多作品操作">
+            <Ellipsis size={20} />
+          </summary>
+          <div
+            className="popover-menu"
+            onClick={(e) => {
+              e.currentTarget.closest('details')!.open = false;
+            }}
+          >
+            {work.workCode && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() =>
+                  api.openExternalUrl(dlsiteWorkUrl(work.workCode!))
+                }
+              >
+                <ExternalLink size={14} />
+                DLsite 原页
+              </button>
+            )}
             <button
+              id="btn-scrape-single"
               type="button"
               className="btn"
-              onClick={() => api.openExternalUrl(dlsiteWorkUrl(work.workCode!))}
+              disabled={scraping}
+              onClick={handleScrape}
             >
-              <ExternalLink size={14} />
-              DLsite 原页
+              <CloudDownload size={14} />
+              {scraping ? '获取中...' : '获取 DLsite 资料'}
             </button>
-          )}
-          <button
-            id="btn-scrape-single"
-            type="button"
-            className="btn"
-            disabled={scraping}
-            onClick={handleScrape}
-          >
-            <CloudDownload size={14} />
-            {scraping ? '获取中...' : '获取 DLsite 资料'}
-          </button>
-          <button
-            id="btn-edit-metadata"
-            type="button"
-            className="btn"
-            onClick={onEditMetadata}
-          >
-            <Edit3 size={14} />
-            编辑元数据
-          </button>
-          <button type="button" className="btn" onClick={handleRevealFolder}>
-            <FolderOpen size={14} />
-            打开目录
-          </button>
-          <button
-            type="button"
-            className="btn btn-danger btn-icon"
-            title="从媒体库移除记录（不删除原文件）"
-            onClick={handleDeleteWork}
-          >
-            <Trash2 size={14} />
-          </button>
-        </div>
+            <button
+              id="btn-edit-metadata"
+              type="button"
+              className="btn"
+              onClick={onEditMetadata}
+            >
+              <Edit3 size={14} />
+              编辑元数据
+            </button>
+            <button type="button" className="btn" onClick={handleRevealFolder}>
+              <FolderOpen size={14} />
+              打开目录
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger btn-icon"
+              title="从媒体库移除记录（不删除原文件）"
+              onClick={handleDeleteWork}
+            >
+              <Trash2 size={14} />
+              移除作品
+            </button>
+          </div>
+        </details>
       </div>
 
       {/* Editorial Hero */}
@@ -812,29 +907,6 @@ export function WorkDetailView({
               </div>
             )}
           </div>
-
-          <div className="detail-quick-stats">
-            <div className="stat-tile">
-              <span className="stat-tile-label">总大小</span>
-              <span className="stat-tile-value">
-                {formatBytes(work.totalSizeBytes)}
-              </span>
-            </div>
-            <div className="stat-tile">
-              <span className="stat-tile-label">内容统计</span>
-              <span className="stat-tile-value">
-                {audioFiles.length > 0
-                  ? `${audioFiles.length} 轨`
-                  : pdfFiles.length > 0
-                    ? `${pdfFiles.length} PDF`
-                    : `${imageFiles.length} 图`}
-              </span>
-            </div>
-            <div className="stat-tile">
-              <span className="stat-tile-label">播放 / 打开</span>
-              <span className="stat-tile-value">{work.playCount} 次</span>
-            </div>
-          </div>
         </div>
 
         <div className="detail-info">
@@ -844,7 +916,9 @@ export function WorkDetailView({
             ) : (
               <span className="pill pill-local">纯本地作品</span>
             )}
-            <span className="pill pill-type">{workTypeLabel(work.workType)}</span>
+            <span className="pill pill-type">
+              {workTypeLabel(work.workType)}
+            </span>
             {work.isArchive && (
               <span className="pill pill-archive">
                 <Archive size={11} />
@@ -854,12 +928,15 @@ export function WorkDetailView({
             {work.hasSubtitles && (
               <span className="pill pill-sub">
                 <Captions size={11} />
-                含 LRC / VTT 字幕
+                含字幕
               </span>
             )}
             <span className="mini-tag">{ageRatingLabel(work.ageRating)}</span>
             {work.releaseDate && (
-              <span className="mini-tag" style={{ fontFamily: 'var(--font-mono)' }}>
+              <span
+                className="mini-tag"
+                style={{ fontFamily: 'var(--font-mono)' }}
+              >
                 {work.releaseDate}
               </span>
             )}
@@ -981,20 +1058,6 @@ export function WorkDetailView({
               </div>
             )}
 
-            {(work.illustrators.length > 0 || work.scenarios.length > 0) && (
-              <div className="meta-row">
-                <span className="meta-label">制作阵容</span>
-                <div className="meta-values" style={{ color: 'var(--text-secondary)' }}>
-                  {work.illustrators.length > 0 && (
-                    <span>插画：{work.illustrators.join(' / ')}</span>
-                  )}
-                  {work.scenarios.length > 0 && (
-                    <span>剧本：{work.scenarios.join(' / ')}</span>
-                  )}
-                </div>
-              </div>
-            )}
-
             {work.tags.length > 0 && (
               <div className="meta-row">
                 <span className="meta-label">标签</span>
@@ -1014,10 +1077,6 @@ export function WorkDetailView({
             )}
           </div>
 
-          {work.description && (
-            <p className="detail-description">{work.description}</p>
-          )}
-
           {/* Primary Action & Personal Rating / Status / Collections */}
           <div className="detail-controls-bar">
             <button
@@ -1026,64 +1085,27 @@ export function WorkDetailView({
               className="btn btn-primary"
               onClick={handlePrimaryPlay}
             >
-              {audioFiles.length > 0 ? (
+              {game ? (
+                <>
+                  <Rocket size={16} />
+                  启动游戏
+                </>
+              ) : album.resume && !visual ? (
                 <>
                   <Play size={15} fill="currentColor" />
-                  {work.lastPositionSec > 2
-                    ? `继续播放 (${formatDuration(work.lastPositionSec)})`
-                    : '开始播放音声'}
+                  {album.resume.id === work.lastTrackId ? '继续播放' : '播放'}
                 </>
-              ) : pdfFiles.length > 0 ? (
+              ) : pdfFiles.length || imageFiles.length ? (
                 <>
-                  <BookOpen size={15} />
-                  打开 PDF 阅读器
-                </>
-              ) : imageFiles.length > 0 ? (
-                <>
-                  <BookOpen size={15} />
-                  阅读漫画 / CG ({imageFiles.length}P)
+                  <BookOpen size={16} />
+                  {work.lastTrackId ? '继续阅读' : '开始阅读'}
                 </>
               ) : (
-                <>
-                  <Rocket size={15} />
-                  启动 / 打开归档
-                </>
+                '查看文件'
               )}
             </button>
 
-            {/* Star Rating */}
-            <div className="star-picker" aria-label="个人评分">
-              {[1, 2, 3, 4, 5].map((star) => (
-                <button
-                  key={star}
-                  type="button"
-                  className={`star-btn ${work.userRating >= star ? 'filled' : ''}`}
-                  title={`${star} 星`}
-                  onClick={() => handleSetRating(star)}
-                >
-                  <Star
-                    size={16}
-                    fill={work.userRating >= star ? 'currentColor' : 'none'}
-                  />
-                </button>
-              ))}
-            </div>
-
-            {/* Progress Status Selector */}
-            <select
-              aria-label="进度状态"
-              className="select-control"
-              value={work.progressStatus}
-              onChange={(e) =>
-                handleSetStatus(e.target.value as ProgressStatus)
-              }
-            >
-              {STATUS_OPTIONS.map((st) => (
-                <option key={st} value={st}>
-                  状态：{progressStatusLabel(st)}
-                </option>
-              ))}
-            </select>
+            <FavoriteButton work={work} withText className="btn" />
 
             {/* Collections Popover */}
             <div className="popover-wrap">
@@ -1117,7 +1139,13 @@ export function WorkDetailView({
                           className={`popover-option ${active ? 'active' : ''}`}
                           onClick={() => handleToggleCollection(col.id)}
                         >
-                          <span style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          <span
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '8px',
+                            }}
+                          >
                             <span
                               className="collection-dot"
                               style={{ background: col.color }}
@@ -1136,43 +1164,95 @@ export function WorkDetailView({
         </div>
       </section>
 
-      {/* Tabs (Apple Segmented Control) */}
-      <div className="tabs-bar">
-        <div className="segmented-control" role="tablist" aria-label="作品详情分页">
+      <div className="album-tabs">
+        {album.tracks.length > 0 && (
           <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'files'}
-            className={`tab-btn ${activeTab === 'files' ? 'active' : ''}`}
-            onClick={() => setActiveTab('files')}
+            aria-pressed={activeTab === 'tracks'}
+            onClick={() => setActiveTab('tracks')}
           >
-            <Folder size={14} />
-            文件与压缩包树 ({work.files.filter((f) => !f.isDir).length})
+            音轨
           </button>
-          {(work.sampleImages.length > 0 || imageFiles.length > 0) && (
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'gallery'}
-              className={`tab-btn ${activeTab === 'gallery' ? 'active' : ''}`}
-              onClick={() => setActiveTab('gallery')}
-            >
-              <ImageIcon size={14} />
-              预览图 / 图集 ({imageFiles.length + work.sampleImages.length})
-            </button>
-          )}
+        )}
+        <button
+          aria-pressed={activeTab === 'about'}
+          onClick={() => setActiveTab('about')}
+        >
+          作品介绍
+        </button>
+        {(imageFiles.length > 0 || work.sampleImages.length > 0) && (
           <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'notes'}
-            className={`tab-btn ${activeTab === 'notes' ? 'active' : ''}`}
-            onClick={() => setActiveTab('notes')}
+            aria-pressed={activeTab === 'gallery'}
+            onClick={() => setActiveTab('gallery')}
           >
-            <Gamepad2 size={14} />
-            游戏启动与个人笔记
+            {visual ? '页面' : '图集'}
           </button>
-        </div>
+        )}
+        <button
+          aria-pressed={activeTab === 'files'}
+          onClick={() => setActiveTab('files')}
+        >
+          文件
+        </button>
+        <button
+          aria-pressed={activeTab === 'notes'}
+          onClick={() => setActiveTab('notes')}
+        >
+          {game ? '启动与笔记' : '笔记'}
+        </button>
       </div>
+      {activeTab === 'tracks' && (
+        <AlbumTracks
+          album={album}
+          playingId={playingFileId}
+          files={work.files}
+          onPlay={(t) => onPlayAudio(work, t, album.tracks, t.lastPosition)}
+          onSubtitles={
+            isTauriRuntime() ? handleBatchMountLocalFolder : undefined
+          }
+          onMore={(e, t) =>
+            openMenu(e, [
+              {
+                id: 'play',
+                label: '从头播放',
+                onSelect: () => onPlayAudio(work, t, album.tracks, 0),
+              },
+              {
+                id: 'mount',
+                label: '挂载字幕',
+                onSelect: () => void handleMountLocalSubtitle(t),
+              },
+              ...(t.mountedSubtitlePath
+                ? [
+                    {
+                      id: 'unmount',
+                      label: '解除挂载',
+                      onSelect: () => void handleUnmountLocalSubtitle(t),
+                    },
+                  ]
+                : []),
+              {
+                id: 'tree',
+                label: '查看文件',
+                onSelect: () => setActiveTab('files'),
+              },
+            ])
+          }
+        />
+      )}
+      {activeTab === 'about' && (
+        <section className="album-about">
+          <p>{work.description || '暂无作品简介'}</p>
+          <p>
+            {work.illustrators.length > 0 &&
+              '插画 · ' + work.illustrators.join('、')}
+            　
+            {work.scenarios.length > 0 && '剧本 · ' + work.scenarios.join('、')}
+          </p>
+          <p>
+            {formatBytes(work.totalSizeBytes)} · 播放或打开 {work.playCount} 次
+          </p>
+        </section>
+      )}
 
       {/* Tab 1: Virtual File & Archive Tree */}
       {activeTab === 'files' && (
@@ -1183,7 +1263,10 @@ export function WorkDetailView({
                 [
                   ['all', '全部文件'],
                   ['audio', `音声 (${audioFiles.length})`],
-                  ['visual', `漫画/PDF (${imageFiles.length + pdfFiles.length})`],
+                  [
+                    'visual',
+                    `漫画/PDF (${imageFiles.length + pdfFiles.length})`,
+                  ],
                   ['subtitle', '字幕'],
                   ['text', '文档/说明'],
                 ] as const
@@ -1218,7 +1301,14 @@ export function WorkDetailView({
                 ))}
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                flexWrap: 'wrap',
+              }}
+            >
               {dirPaths.length > 0 && (
                 <button
                   type="button"
@@ -1287,7 +1377,13 @@ export function WorkDetailView({
                 <button
                   type="button"
                   className="btn btn-primary btn-sm"
-                  onClick={() => onOpenImageReader(work, imageFiles, 0)}
+                  onClick={() =>
+                    onOpenImageReader(
+                      work,
+                      imageFiles,
+                      imageResumeIndex(imageFiles, work.lastTrackId),
+                    )
+                  }
                 >
                   <BookOpen size={13} />
                   进入全屏漫画阅读器
@@ -1330,17 +1426,60 @@ export function WorkDetailView({
       {activeTab === 'notes' && (
         <div className="notes-panel">
           <div className="panel-card">
-            <h3>启动目标与归档信息</h3>
+            <h3>评分与进度</h3>
+            {/* Star Rating */}
+            <div className="star-picker" aria-label="个人评分">
+              {[1, 2, 3, 4, 5].map((star) => (
+                <button
+                  key={star}
+                  type="button"
+                  className={`star-btn ${work.userRating >= star ? 'filled' : ''}`}
+                  title={`${star} 星`}
+                  onClick={() => handleSetRating(star)}
+                >
+                  <Star
+                    size={16}
+                    fill={work.userRating >= star ? 'currentColor' : 'none'}
+                  />
+                </button>
+              ))}
+            </div>
+
+            {/* Progress Status Selector */}
+            <select
+              aria-label="进度状态"
+              className="select-control"
+              value={work.progressStatus}
+              onChange={(e) =>
+                handleSetStatus(e.target.value as ProgressStatus)
+              }
+            >
+              {STATUS_OPTIONS.map((st) => (
+                <option key={st} value={st}>
+                  状态：{progressStatusLabel(st)}
+                </option>
+              ))}
+            </select>
+            <h3>{game ? '启动目标与归档信息' : '本地文件'}</h3>
             <div style={{ fontSize: '12.5px', color: 'var(--text-secondary)' }}>
               本地位置：
-              <code style={{ fontFamily: 'var(--font-mono)', wordBreak: 'break-all' }}>
+              <code
+                style={{
+                  fontFamily: 'var(--font-mono)',
+                  wordBreak: 'break-all',
+                }}
+              >
                 {work.sourcePath}
               </code>
             </div>
 
             {exeFiles.length > 0 ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                <div style={{ fontSize: '12.5px', color: 'var(--text-tertiary)' }}>
+              <div
+                style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}
+              >
+                <div
+                  style={{ fontSize: '12.5px', color: 'var(--text-tertiary)' }}
+                >
                   检测到 {exeFiles.length} 个可执行文件：
                 </div>
                 {exeFiles.map((exe) => (
@@ -1379,7 +1518,9 @@ export function WorkDetailView({
                 ))}
               </div>
             ) : (
-              <div style={{ fontSize: '12.5px', color: 'var(--text-tertiary)' }}>
+              <div
+                style={{ fontSize: '12.5px', color: 'var(--text-tertiary)' }}
+              >
                 未检测到独立可执行文件，仍可直接打开作品所在文件夹或归档。
               </div>
             )}
@@ -1393,7 +1534,11 @@ export function WorkDetailView({
                 <Rocket size={14} />
                 外部打开 / 启动作品
               </button>
-              <button type="button" className="btn" onClick={handleRevealFolder}>
+              <button
+                type="button"
+                className="btn"
+                onClick={handleRevealFolder}
+              >
                 <FolderOpen size={14} />
                 在文件管理器中定位
               </button>

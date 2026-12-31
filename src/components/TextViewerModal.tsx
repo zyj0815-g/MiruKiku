@@ -1,3 +1,4 @@
+import { useDialogFocus } from '../hooks/useDialogFocus';
 import { FileText, X } from 'lucide-react';
 import type { TextPreview } from '../types';
 
@@ -7,9 +8,11 @@ interface TextViewerModalProps {
 }
 
 export function TextViewerModal({ preview, onClose }: TextViewerModalProps) {
+  const dialog = useDialogFocus({ onEscape: onClose });
   return (
     <div
       className="modal-backdrop"
+      ref={dialog} tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-label={preview.fileName}
@@ -26,7 +29,7 @@ export function TextViewerModal({ preview, onClose }: TextViewerModalProps) {
           </div>
           <button
             type="button"
-            className="btn btn-ghost btn-icon sm"
+            className="btn btn-ghost btn-icon sm" aria-label="关闭"
             onClick={onClose}
           >
             <X size={16} />

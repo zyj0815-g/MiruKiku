@@ -96,6 +96,16 @@ fn list_works(svc: State<'_, Arc<AppService>>, query: WorkQuery) -> CmdResult<Wo
 }
 
 #[tauri::command]
+fn favorite_keys(svc: State<'_, Arc<AppService>>) -> CmdResult<std::collections::HashSet<String>> {
+    svc.db.favorite_keys().map_err(err_str)
+}
+
+#[tauri::command]
+fn set_favorites(svc: State<'_, Arc<AppService>>, keys: Vec<String>, favorite: bool) -> CmdResult<()> {
+    svc.db.set_favorites(&keys, favorite).map_err(err_str)
+}
+
+#[tauri::command]
 fn get_work_detail(svc: State<'_, Arc<AppService>>, work_id: i64) -> CmdResult<WorkDetail> {
     svc.get_work_detail(work_id).map_err(err_str)
 }
@@ -856,6 +866,8 @@ pub fn run() {
             scan_library_root,
             scan_all_libraries,
             list_works,
+            favorite_keys,
+            set_favorites,
             get_work_detail,
             update_work_metadata,
             update_work_title,

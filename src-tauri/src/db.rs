@@ -5,7 +5,7 @@ use crate::models::{
 };
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
-use rand::seq::SliceRandom;
+use rand::{seq::SliceRandom, SeedableRng};
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, ToSql};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -328,6 +328,18 @@ impl Database {
             );
             CREATE INDEX IF NOT EXISTS idx_mounted_subtitles_work ON mounted_subtitles(work_key);
             "#,
+        )?;
+
+        // A rating used to double as a favorite. Import it only on the first upgrade.
+        conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             CREATE TABLE IF NOT EXISTS favorites (work_key TEXT PRIMARY KEY);
+             INSERT OR IGNORE INTO favorites (work_key)
+             SELECT COALESCE(NULLIF(UPPER(TRIM(work_code)), ''), 'local:' || id)
+             FROM works WHERE user_rating >= 5
+               AND NOT EXISTS (SELECT 1 FROM settings WHERE key='favorites_imported');
+             INSERT OR IGNORE INTO settings (key, value) VALUES ('favorites_imported', '1');
+             COMMIT;",
         )?;
 
         // Idempotent migrations for existing databases
@@ -664,7 +676,14 @@ impl Database {
             (tx.last_insert_rowid(), true)
         };
 
-        // Replace virtual file tree (progress is keyed by virtual_path in media_progress, so preserved!)
+        // Keep IDs for unchanged paths: live queues and stream URLs use them.
+        let existing_ids = {
+            let mut stmt = tx.prepare("SELECT virtual_path, id FROM work_files WHERE work_id = ?1")?;
+            let rows = stmt.query_map(params![work_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            rows.collect::<rusqlite::Result<HashMap<_, _>>>()?
+        };
         tx.execute("DELETE FROM work_files WHERE work_id = ?1", params![work_id])?;
 
         let mut vpath_to_id: HashMap<String, i64> = HashMap::with_capacity(item.files.len());
@@ -673,8 +692,8 @@ impl Database {
                 "INSERT INTO work_files (
                     work_id, virtual_path, name, parent_path, is_dir, is_archive_container,
                     disk_path, archive_path, inner_path, kind, size_bytes,
-                    duration_sec, audio_format, sample_rate, bitrate_kbps
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                    duration_sec, audio_format, sample_rate, bitrate_kbps, id
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             )?;
 
             for f in &item.files {
@@ -693,7 +712,8 @@ impl Database {
                     f.duration_sec,
                     f.audio_format,
                     f.sample_rate,
-                    f.bitrate_kbps
+                    f.bitrate_kbps,
+                    existing_ids.get(&f.virtual_path)
                 ])?;
                 vpath_to_id.insert(f.virtual_path.clone(), tx.last_insert_rowid());
             }
@@ -1023,6 +1043,34 @@ impl Database {
         Ok(())
     }
 
+    fn read_favorites(conn: &Connection) -> Result<HashSet<String>> {
+        let mut stmt = conn.prepare("SELECT work_key FROM favorites")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn favorite_keys(&self) -> Result<HashSet<String>> {
+        Self::read_favorites(&self.conn.lock().unwrap())
+    }
+
+    pub fn set_favorites(&self, keys: &[String], favorite: bool) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let sql = if favorite {
+            "INSERT OR IGNORE INTO favorites (work_key) VALUES (?1)"
+        } else {
+            "DELETE FROM favorites WHERE work_key = ?1"
+        };
+        for key in keys {
+            if key.trim().is_empty() {
+                anyhow::bail!("Empty favorite key");
+            }
+            tx.execute(sql, params![key])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn list_works(
         &self,
         query: &WorkQuery,
@@ -1039,33 +1087,33 @@ impl Database {
             .filter(|s| !s.is_empty());
         let search_lower = search_trimmed.map(|s| s.to_lowercase());
 
-        // Match filenames inside local works & archives, plus local notes, via SQLite LIKE
-        let mut local_extra_search_hits: HashSet<i64> = HashSet::new();
+        // Literal substring search, including SQL wildcard characters in file names.
+        let mut local_extra_search_hits = HashSet::new();
         if let Some(st) = search_trimmed {
-            let pattern = format!("%{}%", st);
-            if let Ok(mut stmt) =
-                conn.prepare("SELECT DISTINCT work_id FROM work_files WHERE name LIKE ?1")
-            {
-                if let Ok(rows) = stmt.query_map(params![pattern], |r| r.get::<_, i64>(0)) {
-                    for id in rows.flatten() {
-                        local_extra_search_hits.insert(id);
-                    }
-                }
-            }
-            if let Ok(mut stmt) =
-                conn.prepare("SELECT id FROM works WHERE COALESCE(notes, '') LIKE ?1")
-            {
-                if let Ok(rows) = stmt.query_map(params![pattern], |r| r.get::<_, i64>(0)) {
-                    for id in rows.flatten() {
-                        local_extra_search_hits.insert(id);
-                    }
-                }
+            let mut stmt = conn.prepare(
+                "SELECT work_id FROM work_files WHERE instr(lower(name), lower(?1)) > 0
+                 UNION SELECT id FROM works WHERE instr(lower(notes), lower(?1)) > 0",
+            )?;
+            for row in stmt.query_map(params![st], |r| r.get::<_, i64>(0))? {
+                local_extra_search_hits.insert(row?);
             }
         }
 
+        let favorites = if query.only_favorites == Some(true) {
+            Some(Self::read_favorites(&conn)?)
+        } else {
+            None
+        };
         let mut filtered: Vec<WorkSummary> = all_works
             .into_iter()
             .filter(|w| {
+                if let Some(keys) = &favorites {
+                    let key = w.work_code.as_deref().map(str::trim).filter(|v| !v.is_empty())
+                        .map(str::to_uppercase).unwrap_or_else(|| format!("local:{}", w.id));
+                    if !keys.contains(&key) {
+                        return false;
+                    }
+                }
                 if let Some(needle) = search_lower.as_deref() {
                     let hit = w.title.to_lowercase().contains(needle)
                         || w.original_title
@@ -1132,6 +1180,11 @@ impl Database {
                                 return false;
                             }
                         }
+                        "downloaded" => {
+                            if !w.is_downloaded {
+                                return false;
+                            }
+                        }
                         "cloud_only" => {
                             if !w.is_cloud_only {
                                 return false;
@@ -1173,8 +1226,12 @@ impl Database {
 
         match query.sort_by.as_deref() {
             Some("random") => {
-                let mut rng = rand::thread_rng();
-                filtered.shuffle(&mut rng);
+                if let Some(seed) = query.random_seed {
+                    filtered.sort_by_key(|w| w.id);
+                    filtered.shuffle(&mut rand::rngs::StdRng::seed_from_u64(seed));
+                } else {
+                    filtered.shuffle(&mut rand::thread_rng());
+                }
             }
             Some("release_date") => {
                 filtered.sort_by(|a, b| {
@@ -1207,7 +1264,7 @@ impl Database {
                             .unwrap_or(0.0)
                             .partial_cmp(&a.dlsite_rating.unwrap_or(0.0))
                             .unwrap_or(std::cmp::Ordering::Equal)
-                    })
+                    }).then_with(|| b.id.cmp(&a.id))
                 });
             }
             Some("dlsite_rating") => {
@@ -1226,13 +1283,15 @@ impl Database {
                     let ka = a.work_code.as_deref().unwrap_or(&a.title);
                     let kb = b.work_code.as_deref().unwrap_or(&b.title);
                     let ord = ka.to_lowercase().cmp(&kb.to_lowercase());
-                    if desc { ord.reverse() } else { ord }
+                    let ord = if desc { ord.reverse() } else { ord };
+                    ord.then_with(|| b.id.cmp(&a.id))
                 });
             }
             Some("title") => {
                 filtered.sort_by(|a, b| {
                     let ord = a.title.to_lowercase().cmp(&b.title.to_lowercase());
-                    if desc { ord.reverse() } else { ord }
+                    let ord = if desc { ord.reverse() } else { ord };
+                    ord.then_with(|| b.id.cmp(&a.id))
                 });
             }
             _ => {
@@ -1323,6 +1382,8 @@ impl Database {
                             play_count: row.get(28)?,
                             last_played_at: row.get(29)?,
                             last_track_id: None,
+                            last_track_name: None,
+                            last_track_duration_sec: None,
                             last_position_sec: row.get(31)?,
                             metadata_scraped: row.get::<_, i64>(32)? != 0,
                             title_locked: row.get::<_, i64>(39)? != 0,
@@ -1332,6 +1393,7 @@ impl Database {
                             tags: Vec::new(),
                             collections: Vec::new(),
                             is_cloud_only: false,
+                            is_downloaded: false,
                         },
                         row.get::<_, Option<String>>(35)?,
                         row.get::<_, String>(36)?,
@@ -1521,10 +1583,11 @@ impl Database {
         });
 
         if let Some(vp) = last_track_vpath {
-            summary.last_track_id = files
-                .iter()
-                .find(|f| f.virtual_path == vp)
-                .map(|f| f.id);
+            if let Some(file) = files.iter().find(|f| f.virtual_path == vp) {
+                summary.last_track_id = Some(file.id);
+                summary.last_track_name = Some(file.name.clone());
+                summary.last_track_duration_sec = file.duration_sec;
+            }
         }
 
         Ok(WorkDetail {
@@ -2403,9 +2466,9 @@ impl Database {
         if let Some(search) = &query.search {
             let trimmed = search.trim();
             if !trimmed.is_empty() {
-                let pattern = format!("%{}%", trimmed);
+                let pattern = format!("%{}%", trimmed.replace('!', "!!").replace('%', "!%").replace('_', "!_"));
                 conditions.push(
-                    "(p.work_code LIKE ? OR COALESCE(NULLIF(p.custom_title, ''), p.title) LIKE ? OR p.title LIKE ? OR COALESCE(p.original_title, '') LIKE ? OR COALESCE(p.circle_name, '') LIKE ? OR p.cvs_json LIKE ? OR p.tags_json LIKE ?)"
+                    "(p.work_code LIKE ? ESCAPE '!' OR COALESCE(NULLIF(p.custom_title, ''), p.title) LIKE ? ESCAPE '!' OR p.title LIKE ? ESCAPE '!' OR COALESCE(p.original_title, '') LIKE ? ESCAPE '!' OR COALESCE(p.circle_name, '') LIKE ? ESCAPE '!' OR p.cvs_json LIKE ? ESCAPE '!' OR p.tags_json LIKE ? ESCAPE '!')"
                         .to_string(),
                 );
                 for _ in 0..7 {
@@ -2463,7 +2526,7 @@ impl Database {
                 format!("ORDER BY COALESCE(p.release_date, '') {}, p.work_code DESC", sort_dir)
             }
             Some("title") => format!(
-                "ORDER BY COALESCE(NULLIF(p.custom_title, ''), p.title) COLLATE NOCASE {}",
+                "ORDER BY COALESCE(NULLIF(p.custom_title, ''), p.title) COLLATE NOCASE {}, p.work_code DESC",
                 sort_dir
             ),
             Some("work_code") => format!("ORDER BY p.work_code {}", sort_dir),
@@ -2764,6 +2827,8 @@ impl Database {
                         play_count: row.get(28)?,
                         last_played_at: row.get(29)?,
                         last_track_id: None,
+                        last_track_name: None,
+                        last_track_duration_sec: None,
                         last_position_sec: row.get(31)?,
                         metadata_scraped: row.get::<_, i64>(32)? != 0,
                         title_locked: row.get::<_, i64>(35)? != 0,
@@ -2773,6 +2838,7 @@ impl Database {
                         tags: Vec::new(),
                         collections: Vec::new(),
                         is_cloud_only: false,
+                        is_downloaded: false,
                     },
                     last_track_vpath,
                 ))
@@ -2793,6 +2859,7 @@ impl Database {
                 if !upper.is_empty() {
                     local_codes.insert(upper.clone());
                     if let Some(p) = purchase_by_code.get(&upper) {
+                        w.is_downloaded = true;
                         if w.age_rating == "unknown" && p.age_rating != "unknown" {
                             w.age_rating = p.age_rating.clone();
                         }
@@ -2829,13 +2896,19 @@ impl Database {
             }
 
             if let Some(vp) = last_track_vpath {
-                w.last_track_id = conn
+                let last_file = conn
                     .query_row(
-                        "SELECT id FROM work_files WHERE work_id = ?1 AND virtual_path = ?2",
+                        "SELECT id, name, duration_sec FROM work_files
+                         WHERE work_id = ?1 AND virtual_path = ?2",
                         params![w.id, vp],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()?;
+                if let Some((id, name, duration)) = last_file {
+                    w.last_track_id = Some(id);
+                    w.last_track_name = Some(name);
+                    w.last_track_duration_sec = duration;
+                }
             }
             unified.push(w);
         }
@@ -2883,6 +2956,8 @@ impl Database {
                 play_count: 0,
                 last_played_at: None,
                 last_track_id: None,
+                last_track_name: None,
+                last_track_duration_sec: None,
                 last_position_sec: 0.0,
                 metadata_scraped: p.metadata_fetched,
                 title_locked: p.title_locked,
@@ -2892,6 +2967,7 @@ impl Database {
                 tags: p.tags.clone(),
                 collections: Vec::new(),
                 is_cloud_only: true,
+                is_downloaded: false,
             });
         }
 
@@ -2941,6 +3017,86 @@ impl Database {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn rating_and_favorites_are_independent_across_upgrades() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("likes.db");
+        let db = Database::open(&path).unwrap();
+        db.conn.lock().unwrap().execute_batch(
+            "DELETE FROM settings WHERE key='favorites_imported';
+             INSERT INTO library_roots (path,name,created_at) VALUES ('/a','A','2026');
+             INSERT INTO works (root_id,title,source_path,user_rating,created_at,updated_at)
+               VALUES (1,'A','/a/1',5,'2026','2026'),(1,'B','/a/2',3,'2026','2026');
+             INSERT INTO dlsite_purchases (work_code,title,work_type,synced_at)
+               VALUES ('RJ0123','Cloud','audio','2026');"
+        ).unwrap();
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        let q = WorkQuery { only_favorites: Some(true), ..Default::default() };
+        assert_eq!(db.list_works(&q, "", "").unwrap().total, 1);
+        db.set_favorites(&["local:1".into()], false).unwrap();
+        db.set_favorites(&["local:2".into(), "RJ0123".into()], true).unwrap();
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        let liked = db.list_works(&q, "", "").unwrap();
+        assert_eq!(liked.total, 2);
+        assert!(liked.items.iter().any(|w| w.id == 2 && w.user_rating == 3));
+        assert!(liked.items.iter().any(|w| w.is_cloud_only));
+        assert_eq!(db.get_work_detail(1, "", "").unwrap().summary.user_rating, 5);
+        db.update_work_metadata(2, &WorkMetadataPatch {
+            user_rating: Some(0), ..Default::default()
+        }).unwrap();
+        assert_eq!(db.list_works(&q, "", "").unwrap().total, 2);
+    }
+
+    #[test]
+    fn large_libraries_page_without_duplicates() {
+        let tmp = tempdir().unwrap();
+        let db = Database::open(&tmp.path().join("pages.db")).unwrap();
+        db.conn.lock().unwrap().execute_batch(
+            "WITH RECURSIVE n(i) AS (
+                 SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1001
+             )
+             INSERT INTO dlsite_purchases (work_code, title, work_type, synced_at)
+             SELECT printf('RJ%08d', i), 'Series_100%!', 'audio', '2026-01-01' FROM n;"
+        ).unwrap();
+
+        for (limit, sort) in [(120, "title"), (300, "random")] {
+            let mut seen = HashSet::new();
+            for offset in (0..1001).step_by(limit) {
+                let page = db.list_works(&WorkQuery {
+                    search: Some("Series_100%!".into()),
+                    sort_by: Some(sort.into()),
+                    random_seed: Some(42),
+                    limit: Some(limit as i64),
+                    offset: Some(offset),
+                    ..Default::default()
+                }, "", "").unwrap();
+                assert_eq!(page.total, 1001);
+                for work in page.items {
+                    assert!(seen.insert(work.id));
+                }
+            }
+            assert_eq!(seen.len(), 1001);
+        }
+
+        let mut codes = HashSet::new();
+        for offset in [0, 1000] {
+            let page = db.list_dlsite_purchases(&DlsitePurchaseQuery {
+                search: Some("_100%!".into()),
+                sort_by: Some("title".into()),
+                limit: Some(1000),
+                offset: Some(offset),
+                ..Default::default()
+            }).unwrap();
+            assert_eq!(page.total, 1001);
+            for item in page.items {
+                assert!(codes.insert(item.work_code));
+            }
+        }
+        assert_eq!(codes.len(), 1001);
+    }
 
     #[test]
     fn unified_library_merges_and_enriches_local_and_cloud_purchases() {
@@ -3011,6 +3167,7 @@ mod tests {
         db.recalculate_all_audio_durations().unwrap();
         let detail = db.get_work_detail(work_id, "http://127.0.0.1", "tok").unwrap();
         assert!((detail.summary.total_duration_sec - 600.0).abs() < 0.01);
+        db.save_media_progress(work_id, detail.files[0].id, 75.0, true).unwrap();
 
         // Insert DLsite purchases: one matching RJ01112233 + one cloud-only RJ09998877
         db.replace_dlsite_purchases(&[
@@ -3059,6 +3216,17 @@ mod tests {
 
         let local_item = all.items.iter().find(|w| w.work_code.as_deref() == Some("RJ01112233")).unwrap();
         assert!(!local_item.is_cloud_only);
+        assert!(local_item.is_downloaded);
+        assert_eq!(local_item.last_track_id, Some(detail.files[0].id));
+        assert_eq!(local_item.last_track_name.as_ref(), Some(&detail.files[0].name));
+        assert_eq!(local_item.last_track_duration_sec, Some(600.0));
+        assert_eq!(local_item.last_position_sec, 75.0);
+        let downloaded = db.list_works(
+            &WorkQuery { source_type: Some("downloaded".into()), ..Default::default() },
+            "http://127.0.0.1", "tok",
+        ).unwrap();
+        assert_eq!(downloaded.total, 1);
+        assert_eq!(downloaded.items[0].id, work_id);
         assert_eq!(local_item.age_rating, "r18");
         assert_eq!(local_item.circle_name.as_deref(), Some("测试社团A"));
         assert_eq!(local_item.cvs, vec!["声优甲"]);
@@ -3120,6 +3288,13 @@ mod tests {
         let dl_local = dl_list.items.iter().find(|p| p.work_code == "RJ01112233").unwrap();
         assert!((dl_local.local_duration_sec - 600.0).abs() < 0.01);
         assert!(!dl_local.local_is_archive);
+        for search in ["%", "_", "!"] {
+            let result = db.list_dlsite_purchases(&DlsitePurchaseQuery {
+                search: Some(search.into()),
+                ..Default::default()
+            }).unwrap();
+            assert_eq!(result.total, 0, "literal query {search}");
+        }
     }
 
     fn sample_meta(title: &str, tags: Vec<&str>) -> ScrapedMetadataUpdate {

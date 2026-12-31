@@ -6,24 +6,22 @@ import {
   Cloud,
   Headphones,
   Mic,
-  Search,
   Star,
   Tag,
-  X,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { api } from '../api/bridge';
-import type {
-  DlsiteAccountStatus,
-  FacetItem,
-  WorkSummary,
-} from '../types';
+import type { DlsiteAccountStatus, FacetItem, WorkSummary } from '../types';
 import type { NavSection } from './Sidebar';
+import type { usePagination } from '../hooks/usePagination';
+import { Pagination } from './Pagination';
 import { WorkCard } from './WorkCard';
 
 interface SearchViewProps {
   initialQuery: string;
-  onQueryChange: (q: string) => void;
+  chip: SearchChip;
+  setChip: (chip: SearchChip) => void;
+  page: ReturnType<typeof usePagination>;
   cvs: FacetItem[];
   circles: FacetItem[];
   tags: FacetItem[];
@@ -36,11 +34,13 @@ interface SearchViewProps {
   onOpenDlsitePurchasesWithSearch: (q: string) => void;
 }
 
-type SearchChip = 'all' | 'audio' | 'comic' | 'subtitled' | 'archive';
+export type SearchChip = 'all' | 'audio' | 'comic' | 'subtitled' | 'archive';
 
 export function SearchView({
   initialQuery,
-  onQueryChange,
+  chip,
+  setChip,
+  page,
   cvs,
   circles,
   tags,
@@ -52,31 +52,23 @@ export function SearchView({
   onNavigate,
   onOpenDlsitePurchasesWithSearch,
 }: SearchViewProps) {
-  const [query, setQuery] = useState(initialQuery);
-  const [chip, setChip] = useState<SearchChip>('all');
-  const [results, setResults] = useState<WorkSummary[]>([]);
-  const [loading, setLoading] = useState(false);
+  const trimmed = initialQuery.trim();
+  const { limit, offset, clamp } = page;
+  const [retry, setRetry] = useState(0);
+  const request = JSON.stringify([trimmed, chip, offset, retry]);
+  const [response, setResponse] = useState({
+    request: '',
+    items: [] as WorkSummary[],
+    total: 0,
+    failed: false,
+  });
+  const { total, failed, items: results } = response;
+  const loading = response.request !== request;
 
   useEffect(() => {
-    setQuery(initialQuery);
-  }, [initialQuery]);
-
-  const trimmed = query.trim();
-
-  useEffect(() => {
-    onQueryChange(query);
-  }, [query, onQueryChange]);
-
-  useEffect(() => {
-    if (!trimmed && chip === 'all') {
-      setResults([]);
-      setLoading(false);
-      return;
-    }
-
+    if (!trimmed && chip === 'all') return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      setLoading(true);
       void api
         .listWorks({
           search: trimmed || undefined,
@@ -86,14 +78,22 @@ export function SearchView({
           isArchive: chip === 'archive' ? true : undefined,
           sortBy: 'last_played_at',
           sortDir: 'desc',
-          limit: 120,
+          limit,
+          offset,
         })
         .then((wResp) => {
           if (cancelled) return;
-          setResults(wResp.items);
+          clamp(wResp.total);
+          setResponse({
+            request,
+            items: wResp.items,
+            total: wResp.total,
+            failed: false,
+          });
         })
-        .finally(() => {
-          if (!cancelled) setLoading(false);
+        .catch(() => {
+          if (!cancelled)
+            setResponse({ request, items: [], total: 0, failed: true });
         });
     }, 180);
 
@@ -101,7 +101,7 @@ export function SearchView({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [trimmed, chip]);
+  }, [trimmed, chip, limit, offset, clamp, request]);
 
   const matchedCvs = useMemo(() => {
     if (!trimmed) return [];
@@ -120,37 +120,16 @@ export function SearchView({
   const matchedTags = useMemo(() => {
     if (!trimmed) return [];
     const lower = trimmed.toLowerCase();
-    return tags.filter((t) => t.name.toLowerCase().includes(lower)).slice(0, 10);
+    return tags
+      .filter((t) => t.name.toLowerCase().includes(lower))
+      .slice(0, 10);
   }, [trimmed, tags]);
 
   const showDiscovery = !trimmed && chip === 'all';
 
   return (
     <div className="search-view">
-      {/* Large centered Apple-style frosted search pill */}
       <div className="search-hero-wrap">
-        <div className="search-hero-bar">
-          <Search size={18} />
-          <input
-            id="dedicated-search-input"
-            type="text"
-            autoFocus
-            placeholder="搜索作品、RJ/BJ/VJ 号、声优、社团、标签或压缩包内文件..."
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-          />
-          {query && (
-            <button
-              type="button"
-              className="search-clear"
-              aria-label="清空搜索词"
-              onClick={() => setQuery('')}
-            >
-              <X size={15} />
-            </button>
-          )}
-        </div>
-
         <div className="search-chip-row" role="group" aria-label="快捷筛选">
           {(
             [
@@ -165,6 +144,7 @@ export function SearchView({
               key={id}
               type="button"
               className={`chip ${chip === id ? 'active' : ''}`}
+              aria-pressed={chip === id}
               onClick={() => setChip(id)}
             >
               {icon}
@@ -265,8 +245,19 @@ export function SearchView({
           )}
         </div>
       ) : loading ? (
-        <div className="empty-state">
+        <div className="empty-state" role="status">
           <p>正在搜索媒体库...</p>
+        </div>
+      ) : failed ? (
+        <div className="empty-state" role="alert">
+          <p>搜索失败</p>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => setRetry((n) => n + 1)}
+          >
+            重试
+          </button>
         </div>
       ) : (
         <div className="search-results">
@@ -319,9 +310,7 @@ export function SearchView({
           {results.length > 0 && (
             <section className="home-section">
               <div className="home-section-header">
-                <h2 className="home-section-title">
-                  匹配作品 ({results.length})
-                </h2>
+                <h2 className="home-section-title">匹配作品 ({total})</h2>
                 {dlsiteAccount.purchaseCount > 0 && trimmed && (
                   <button
                     type="button"
@@ -344,6 +333,7 @@ export function SearchView({
                   />
                 ))}
               </div>
+              <Pagination page={page} total={total} />
             </section>
           )}
 
@@ -353,7 +343,9 @@ export function SearchView({
             matchedTags.length === 0 && (
               <div className="empty-state">
                 <h3>没有找到与「{trimmed}」匹配的内容</h3>
-                <p>试试搜索 RJ / BJ / VJ 号、声优姓名、社团名或切换快捷筛选。</p>
+                <p>
+                  试试搜索 RJ / BJ / VJ 号、声优姓名、社团名或切换快捷筛选。
+                </p>
               </div>
             )}
         </div>

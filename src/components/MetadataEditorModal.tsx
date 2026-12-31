@@ -1,3 +1,4 @@
+import { useDialogFocus } from '../hooks/useDialogFocus';
 import { ImagePlus, X } from 'lucide-react';
 import { useState } from 'react';
 import { api, isTauriRuntime, pickImagePath } from '../api/bridge';
@@ -29,6 +30,7 @@ export function MetadataEditorModal({
   onToast,
   onClose,
 }: MetadataEditorModalProps) {
+  const dialog = useDialogFocus({ initial: 'input', onEscape: onClose });
   const [title, setTitle] = useState(work.title);
   const [workCode, setWorkCode] = useState(work.workCode || '');
   const [sourceType, setSourceType] = useState<SourceType>(work.sourceType);
@@ -95,13 +97,13 @@ export function MetadataEditorModal({
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div ref={dialog} role="dialog" aria-modal="true" aria-label="编辑作品元数据" tabIndex={-1} className="modal-backdrop" onClick={onClose}>
       <div className="modal-card wide" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <h2>编辑作品元数据</h2>
           <button
             type="button"
-            className="btn btn-ghost btn-icon sm"
+            className="btn btn-ghost btn-icon sm" aria-label="关闭"
             onClick={onClose}
           >
             <X size={16} />

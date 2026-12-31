@@ -1,33 +1,26 @@
+import { useState } from 'react';
 import {
-  Archive,
+  ArrowUpRight,
   BookOpen,
-  Captions,
-  Cloud,
-  Gamepad2,
+  Ellipsis,
   Headphones,
   Play,
+  Square,
+  SquareCheck,
   Star,
 } from 'lucide-react';
 import type { WorkSummary } from '../types';
-import {
-  formatDuration,
-  progressStatusLabel,
-  workTypeLabel,
-} from '../utils/format';
+import { progressStatusLabel, workTypeLabel } from '../utils/format';
+import { FavoriteButton } from './LibraryUI';
 import { CoverBadges } from './CoverBadges';
 
 interface WorkCardProps {
   work: WorkSummary;
   viewMode: 'grid' | 'list';
+  selected?: boolean;
   onOpen: (work: WorkSummary) => void;
   onQuickAction: (work: WorkSummary) => void;
   onContextMenu?: (e: React.MouseEvent, work: WorkSummary) => void;
-}
-
-function TypeIcon({ type }: { type: WorkSummary['workType'] }) {
-  if (type === 'comic') return <BookOpen size={12} />;
-  if (type === 'game') return <Gamepad2 size={12} />;
-  return <Headphones size={12} />;
 }
 
 export function WorkCard({
@@ -36,258 +29,151 @@ export function WorkCard({
   onOpen,
   onQuickAction,
   onContextMenu,
+  selected,
 }: WorkCardProps) {
-  const isCloud = Boolean(work.isCloudOnly);
-  const showDuration =
-    !isCloud && !work.isArchive && work.totalDurationSec > 0;
-  const quickTitle = isCloud
-    ? '打开云端文件'
+  const [unavailable, setUnavailable] = useState<string | null>(null);
+  const list = viewMode === 'list';
+  const picking = selected !== undefined;
+  const detail =
+    work.workType === 'game' ||
+    work.workType === 'mixed' ||
+    (work.isCloudOnly && work.workType !== 'audio');
+  const Icon = detail
+    ? ArrowUpRight
+    : work.workType === 'comic'
+      ? BookOpen
+      : Play;
+  const action = detail
+    ? '查看详情'
     : work.workType === 'comic'
       ? '打开阅读器'
-      : work.workType === 'game'
-        ? '打开作品详情'
-        : '立即播放';
-
-  if (viewMode === 'list') {
-    return (
-      <article
-        className="work-list-row"
-        onClick={() => onOpen(work)}
-        onContextMenu={(e) => onContextMenu?.(e, work)}
-        data-work-id={work.id}
+      : '播放';
+  const meta =
+    [work.cvs.slice(0, 2).join('、'), work.circleName]
+      .filter(Boolean)
+      .join(' · ') || workTypeLabel(work.workType);
+  const duration = work.lastTrackDurationSec ?? 0;
+  const progress =
+    work.progressStatus === 'completed'
+      ? 100
+      : work.lastPositionSec > 0 && duration > 0
+        ? Math.min(100, (work.lastPositionSec / duration) * 100)
+        : 0;
+  const buttons = !picking && (
+    <div className="artwork-actions">
+      <button
+        type="button"
+        className="card-quick-action"
+        title={action}
+        aria-label={action + ' ' + work.title}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (detail) onOpen(work);
+          else onQuickAction(work);
+        }}
       >
-        {work.coverUrl ? (
-          <img
-            src={work.coverUrl}
-            alt={work.title}
-            className="work-list-thumb"
-            loading="lazy"
-          />
-        ) : (
-          <div
-            className="work-list-thumb"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              color: 'var(--text-tertiary)',
-              fontFamily: 'var(--font-mono)',
-              fontSize: '11px',
-            }}
-          >
-            {work.workCode || 'LOCAL'}
-          </div>
-        )}
-
-        <div style={{ minWidth: 0, display: 'flex', flexDirection: 'column', gap: '4px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-            <span className="pill pill-code">{work.workCode || '本地归档'}</span>
-            {work.ageRating === 'r18' && (
-              <span className="pill pill-r18">R-18</span>
-            )}
-            {work.ageRating === 'r15' && (
-              <span className="pill pill-r15">R-15</span>
-            )}
-            {work.ageRating === 'all' && (
-              <span className="pill pill-all-ages">全年龄</span>
-            )}
-            {isCloud ? (
-              <span className="pill pill-cloud">云端</span>
-            ) : (
-              <span className="pill pill-local-badge">本地</span>
-            )}
-            {showDuration && (
-              <span className="mini-tag" style={{ fontFamily: 'var(--font-mono)' }}>
-                {formatDuration(work.totalDurationSec)}
-              </span>
-            )}
-            {work.isArchive && (
-              <span className="mini-tag">
-                <Archive size={10} style={{ marginRight: '3px', verticalAlign: '-1px' }} />
-                {(work.archiveFormat || 'ZIP').toUpperCase()}
-              </span>
-            )}
-            {work.hasSubtitles && (
-              <span className="mini-tag">
-                <Captions size={10} style={{ marginRight: '3px', verticalAlign: '-1px' }} />
-                LRC
-              </span>
-            )}
-          </div>
-          <h3 className="work-card-title" style={{ WebkitLineClamp: 1 }}>
-            {work.title}
-          </h3>
-          <div className="work-card-meta">
-            <span>{work.circleName || workTypeLabel(work.workType)}</span>
-            {work.cvs.length > 0 && <span>· CV: {work.cvs.join(' / ')}</span>}
-          </div>
-        </div>
-
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: '12px',
+        <Icon size={18} fill={Icon === Play ? 'currentColor' : 'none'} />
+      </button>
+      <FavoriteButton work={work} />
+      {onContextMenu && (
+        <button
+          type="button"
+          aria-label={'更多操作 ' + work.title}
+          title="更多操作"
+          onClick={(e) => {
+            e.stopPropagation();
+            onContextMenu(e, work);
           }}
         >
-          {!isCloud && (
-            <span className={`status-dot ${work.progressStatus}`}>
-              {progressStatusLabel(work.progressStatus)}
-            </span>
-          )}
-          {work.userRating > 0 && (
-            <span className="rating-inline">
-              <Star size={12} fill="currentColor" />
-              {work.userRating}
-            </span>
-          )}
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            onClick={(e) => {
-              e.stopPropagation();
-              onQuickAction(work);
-            }}
-          >
-            {isCloud ? (
-              <>
-                <Cloud size={13} />
-                云端
-              </>
-            ) : (
-              <>
-                <Play size={13} fill="currentColor" />
-                {work.workType === 'comic'
-                  ? '阅读'
-                  : work.workType === 'game'
-                    ? '详情'
-                    : '播放'}
-              </>
-            )}
-          </button>
-        </div>
-      </article>
-    );
-  }
-
+          <Ellipsis size={18} />
+        </button>
+      )}
+    </div>
+  );
   return (
     <article
-      className="work-card"
+      className={list ? 'media-line' : 'work-card'}
+      data-work-id={work.id}
+      data-work-code={work.workCode}
+      data-selected={selected}
       onClick={() => onOpen(work)}
       onContextMenu={(e) => onContextMenu?.(e, work)}
-      data-work-id={work.id}
     >
       <div className="work-cover-wrap">
-        {work.coverUrl ? (
+        {work.coverUrl && work.coverUrl !== unavailable ? (
           <img
             src={work.coverUrl}
-            alt={work.title}
-            className="work-cover-img"
+            onError={() => setUnavailable(work.coverUrl!)}
+            alt=""
             loading="lazy"
+            decoding="async"
+            className="work-cover-img"
           />
         ) : (
           <div className="work-cover-placeholder">
-            <TypeIcon type={work.workType} />
-            <div className="work-cover-placeholder-code">
-              {work.workCode || 'LOCAL ARCHIVE'}
-            </div>
-            <div style={{ fontSize: '12px', lineHeight: 1.4 }}>
-              {work.title.slice(0, 28)}
-            </div>
+            <Headphones size={25} />
+            <span>{work.workCode || workTypeLabel(work.workType)}</span>
           </div>
         )}
-
-        <CoverBadges
-          workCode={work.workCode}
-          ageRating={work.ageRating}
-          isCloudOnly={isCloud}
-          totalDurationSec={work.totalDurationSec}
-          isArchive={work.isArchive}
-        />
-
-        <button
-          type="button"
-          className="card-quick-action"
-          title={quickTitle}
-          onClick={(e) => {
-            e.stopPropagation();
-            onQuickAction(work);
-          }}
-        >
-          {isCloud ? (
-            <Play size={17} fill="currentColor" />
-          ) : work.workType === 'comic' ? (
-            <BookOpen size={17} />
-          ) : work.workType === 'game' ? (
-            <Gamepad2 size={17} />
-          ) : (
-            <Play size={17} fill="currentColor" />
-          )}
-        </button>
+        {!list && (
+          <CoverBadges
+            workCode={work.workCode}
+            ageRating={work.ageRating}
+            isCloudOnly={work.isCloudOnly}
+            downloaded={work.isDownloaded}
+            totalDurationSec={work.totalDurationSec}
+            isArchive={work.isArchive}
+          />
+        )}
+        {picking && (
+          <span className="pick-mark">
+            {selected ? <SquareCheck size={19} /> : <Square size={19} />}
+          </span>
+        )}
+        {progress > 0 && (
+          <progress
+            className="cover-progress"
+            aria-label={
+              work.progressStatus === 'completed' ? '已完成' : '上次音轨进度'
+            }
+            value={progress}
+            max={100}
+          />
+        )}
+        {!list && buttons}
       </div>
-
       <div className="work-card-body">
         <h3 className="work-card-title" title={work.title}>
-          {work.title}
+          <button
+            type="button"
+            className="card-detail-link"
+            aria-pressed={selected}
+            aria-label={(picking ? '选择 ' : '查看详情 ') + work.title}
+          >
+            {work.title}
+          </button>
         </h3>
-        <div className="work-card-meta">
-          <span>{work.circleName || (isCloud ? 'DLsite 云端' : '本地归档')}</span>
-          {work.releaseDate && <span>· {work.releaseDate}</span>}
-        </div>
-        {(work.cvs.length > 0 ||
-          work.tags.length > 0 ||
-          work.hasSubtitles ||
-          work.isArchive) && (
-          <div className="work-card-cvs">
-            {work.hasSubtitles && (
-              <span className="mini-tag" title="含同步字幕">
-                LRC
-              </span>
-            )}
-            {work.isArchive && (
-              <span className="mini-tag" title="免解压压缩包直读">
-                {(work.archiveFormat || 'ZIP').toUpperCase()}
-              </span>
-            )}
-            {work.cvs.slice(0, 2).map((cv) => (
-              <span key={cv} className="mini-tag cv">
-                {cv}
-              </span>
-            ))}
-            {work.tags.slice(0, 2).map((t) => (
-              <span key={t} className="mini-tag">
-                {t}
-              </span>
-            ))}
-          </div>
-        )}
-        <div className="work-card-footer">
-          {isCloud ? (
-            <span className="status-dot unplayed">DLsite 云端已购</span>
-          ) : (
-            <span className={`status-dot ${work.progressStatus}`}>
-              {progressStatusLabel(work.progressStatus)}
-            </span>
-          )}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            {work.userRating > 0 ? (
-              <span className="rating-inline" title="我的评分">
-                <Star size={12} fill="currentColor" />
-                {work.userRating}.0
-              </span>
-            ) : work.dlsiteRating ? (
-              <span
-                className="rating-inline"
-                style={{ opacity: 0.72 }}
-                title="DLsite 评分"
-              >
-                <Star size={11} />
-                {work.dlsiteRating.toFixed(2)}
-              </span>
-            ) : null}
-          </div>
+        <div className="work-card-meta" title={meta}>
+          {meta}
         </div>
       </div>
+      {list && (
+        <>
+          <span>{work.workCode}</span>
+          <span>
+            {work.isCloudOnly ? '云端' : work.isDownloaded ? '已下载' : '本地'}
+          </span>
+          <span>
+            {work.userRating > 0 && (
+              <>
+                <Star size={13} /> {work.userRating}
+              </>
+            )}
+          </span>
+          <span>{progressStatusLabel(work.progressStatus)}</span>
+          {buttons}
+        </>
+      )}
     </article>
   );
 }

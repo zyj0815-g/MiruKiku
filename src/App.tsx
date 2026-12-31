@@ -1,3 +1,4 @@
+import { useDialogFocus } from './hooks/useDialogFocus';
 import {
   Archive,
   Bookmark,
@@ -13,19 +14,45 @@ import {
   Info,
   LayoutGrid,
   List,
-  PanelLeftOpen,
+  ArrowDownWideNarrow,
+  ChevronLeft,
+  ChevronRight,
+  Heart,
+  Moon,
+  Sun,
+  SquareCheck,
   Pencil,
   Play,
   RotateCcw,
   Search,
   Shuffle,
   SlidersHorizontal,
-  Star,
   Trash2,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useLayoutEffect,
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { api, isTauriRuntime, listenTauriEvent } from './api/bridge';
+import {
+  Favorites,
+  favoriteKey,
+  useFavoriteState,
+  AppearanceContext,
+  loadAppearance,
+  type Appearance,
+} from './hooks/library';
+import { TaskCenter } from './components/TaskCenter';
+import { audioVersions, preferredVersion } from './hooks/album';
+import { usePagination } from './hooks/usePagination';
+import { Pagination } from './components/Pagination';
+import { PlaybackDock } from './components/PlaybackDock';
 import { AudioPlayerBar } from './components/AudioPlayerBar';
 import {
   ComicReaderModal,
@@ -41,13 +68,14 @@ import { FacetBrowserView } from './components/FacetBrowserView';
 import { HomeView } from './components/HomeView';
 import { LyricsDrawer } from './components/LyricsDrawer';
 import { MetadataEditorModal } from './components/MetadataEditorModal';
-import { SearchView } from './components/SearchView';
+import { SearchView, type SearchChip } from './components/SearchView';
 import { SettingsModal } from './components/SettingsModal';
 import { Sidebar, type NavSection } from './components/Sidebar';
 import { TextViewerModal } from './components/TextViewerModal';
 import { WorkCard } from './components/WorkCard';
 import { WindowControls } from './components/WindowControls';
 import { WorkDetailView } from './components/WorkDetailView';
+import { usePlaybackControls } from './hooks/playback';
 import { AudioPlayerProvider, useAudioPlayer } from './hooks/useAudioPlayer';
 import type {
   AppSettings,
@@ -66,11 +94,12 @@ import type {
   WorkSummary,
 } from './types';
 import { DEFAULT_ACCENT_COLOR, applyAccentTheme } from './utils/accent';
-import { dlsiteWorkUrl, getSiblingEntriesByKind } from './utils/format';
+import { dlsiteWorkUrl, running, imageResumeIndex } from './utils/format';
 import {
   DEFAULT_GLOBAL_HOTKEYS,
   DEFAULT_SHORTCUTS,
   eventToShortcutCombo,
+  formatShortcutLabel,
   resolveShortcuts,
 } from './utils/shortcuts';
 
@@ -97,6 +126,8 @@ function getNavKey(nav: NavSection): string {
 
 function getNavOrderIndex(nav: NavSection, collections: Collection[]): number {
   switch (nav.type) {
+    case 'tasks':
+      return 107;
     case 'search':
       return 0;
     case 'home':
@@ -114,7 +145,11 @@ function getNavOrderIndex(nav: NavSection, collections: Collection[]): number {
     case 'recent':
       return 100;
     case 'workType':
-      return nav.workType === 'audio' ? 101 : nav.workType === 'comic' ? 102 : 103;
+      return nav.workType === 'audio'
+        ? 101
+        : nav.workType === 'comic'
+          ? 102
+          : 103;
     case 'facet':
       return nav.facet === 'cv' ? 104 : nav.facet === 'circle' ? 105 : 106;
   }
@@ -122,6 +157,7 @@ function getNavOrderIndex(nav: NavSection, collections: Collection[]): number {
 
 function isWorksNav(nav: NavSection): boolean {
   return (
+    nav.type !== 'tasks' &&
     nav.type !== 'home' &&
     nav.type !== 'search' &&
     nav.type !== 'facet' &&
@@ -129,20 +165,141 @@ function isWorksNav(nav: NavSection): boolean {
   );
 }
 
-function MiruKikuWorkspace() {
+function TaskbarSync() {
   const player = useAudioPlayer();
+  // Sync playback state & progress to Windows 10/11 taskbar thumbnail toolbar + icon progress
+  const lastTaskbarSyncRef = useRef<{
+    hasTrack: boolean;
+    isPlaying: boolean;
+    trackId: string | null;
+    sentAt: number;
+    ratio: number;
+  }>({
+    hasTrack: false,
+    isPlaying: false,
+    trackId: null,
+    sentAt: 0,
+    ratio: 0,
+  });
+
+  useEffect(() => {
+    const hasTrack = Boolean(player.currentTrack && player.work);
+    const ratio =
+      hasTrack && player.duration > 0
+        ? Math.min(1, Math.max(0, player.currentTime / player.duration))
+        : 0;
+    const now = Date.now();
+    const prev = lastTaskbarSyncRef.current;
+    const trackId = player.currentTrack?.mediaUrl ?? null;
+    const stateChanged =
+      prev.hasTrack !== hasTrack ||
+      prev.isPlaying !== player.isPlaying ||
+      prev.trackId !== trackId;
+    const ratioJumped = Math.abs(prev.ratio - ratio) >= 0.04;
+    if (!stateChanged && !ratioJumped && now - prev.sentAt < 900) return;
+
+    lastTaskbarSyncRef.current = {
+      hasTrack,
+      isPlaying: player.isPlaying,
+      trackId,
+      sentAt: now,
+      ratio,
+    };
+    void api.updateTaskbarPlayback({
+      hasTrack,
+      isPlaying: player.isPlaying,
+      progressRatio: ratio,
+      title: hasTrack && player.currentTrack ? player.currentTrack.name : null,
+    });
+  }, [
+    player.currentTrack,
+    player.work,
+    player.isPlaying,
+    player.currentTime,
+    player.duration,
+  ]);
+  return null;
+}
+
+function MiruKikuWorkspace() {
+  const player = usePlaybackControls();
   const { openMenu } = useContextMenu();
 
   // Navigation & Filters — default landing view is Home ("主页")
-  const [nav, setNav] = useState<NavSection>({ type: 'home' });
-  const [selectedWorkId, setSelectedWorkId] = useState<number | null>(null);
+  const [nav, navigate] = useState<NavSection>({ type: 'home' });
+  const [previous, setPrevious] = useState<NavSection[]>([]);
+  const [future, setFuture] = useState<NavSection[]>([]);
+  const [forwardWork, setForwardWork] = useState<number | null>(null);
+  const [appearance, setAppearance] = useState(loadAppearance);
+  const appearanceRef = useRef(appearance);
+  const changeAppearance = useCallback(
+    (patch: Partial<Appearance>, preview = false) => {
+      const next = { ...appearanceRef.current, ...patch };
+      appearanceRef.current = next;
+      setAppearance(next);
+      if (!preview) {
+        try {
+          localStorage.setItem('mirukiku.appearance', JSON.stringify(next));
+        } catch {
+          // A restricted WebView can still apply the preferences for this session.
+        }
+      }
+    },
+    [],
+  );
+  const [batchBusy, setBatchBusy] = useState(false);
+  const setNav = useCallback(
+    (next: NavSection) => {
+      setForwardWork(null);
+      if (getNavKey(next) !== getNavKey(nav)) {
+        setPrevious((a) => [...a.slice(-49), nav]);
+        setFuture([]);
+        navigate(next);
+      }
+    },
+    [nav],
+  );
+  const [selectedWorkId, setDetailId] = useState<number | null>(null);
   const [selectedWork, setSelectedWork] = useState<WorkDetail | null>(null);
-  const [focusCloudWorkCode, setFocusCloudWorkCode] = useState<string | null>(null);
+  const detailRequest = useRef(0);
+  const quickRequest = useRef(0);
+  const cancelQuickAction = useCallback(() => {
+    quickRequest.current++;
+  }, []);
+  const activeDetail = useRef<number | null>(null);
+  const setSelectedWorkId = useCallback((id: number | null) => {
+    quickRequest.current++;
+    if (activeDetail.current === id) return;
+    activeDetail.current = id;
+    detailRequest.current++;
+    setDetailId(id);
+    setSelectedWork(null);
+  }, []);
+  const [focusCloudWorkCode, setFocusCloudWorkCode] = useState<string | null>(
+    null,
+  );
+  const clearFocusCloudWork = useCallback(
+    () => setFocusCloudWorkCode(null),
+    [],
+  );
   const [homeRefreshSignal, setHomeRefreshSignal] = useState(0);
 
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(
+    () => window.innerWidth < 1200,
+  );
+  useEffect(() => {
+    const media = window.matchMedia('(max-width:1199px)');
+    const adapt = () => setSidebarCollapsed(media.matches);
+    media.addEventListener('change', adapt);
+    return () => media.removeEventListener('change', adapt);
+  }, []);
   const [search, setSearch] = useState('');
   const [dedicatedSearchQuery, setDedicatedSearchQuery] = useState('');
+  const [searchChip, setSearchChip] = useState<SearchChip>('all');
+  const searchPage = usePagination(
+    JSON.stringify([dedicatedSearchQuery.trim(), searchChip]),
+    120,
+  );
   const [dlsiteSearch, setDlsiteSearch] = useState('');
   const [facetSearch, setFacetSearch] = useState('');
   const [activeCv, setActiveCv] = useState<string | null>(null);
@@ -154,8 +311,23 @@ function MiruKikuWorkspace() {
   const [minRating, setMinRating] = useState<number>(0);
   const [onlySubtitled, setOnlySubtitled] = useState<boolean>(false);
   const [onlyArchive, setOnlyArchive] = useState<boolean>(false);
-  const [sortBy, setSortBy] = useState<WorkQuery['sortBy']>('created_at');
-  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
+  type Sort = { sortBy: WorkQuery['sortBy']; sortDir: 'asc' | 'desc' };
+  const sortGroup =
+    nav.type === 'recent' || nav.type === 'favorites' ? nav.type : 'library';
+  const [sorts, setSorts] = useState<Record<typeof sortGroup, Sort>>({
+    library: { sortBy: 'created_at', sortDir: 'desc' },
+    favorites: { sortBy: 'created_at', sortDir: 'desc' },
+    recent: { sortBy: 'last_played_at', sortDir: 'desc' },
+  });
+  const { sortBy, sortDir } = sorts[sortGroup];
+  const [randomSeed, setRandomSeed] = useState(() => Date.now());
+  const setSortBy = (field: WorkQuery['sortBy']) => {
+    if (field === 'random') setRandomSeed(Date.now());
+    setSorts((prev) => ({
+      ...prev,
+      [sortGroup]: { ...prev[sortGroup], sortBy: field },
+    }));
+  };
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
   const [filterMenuOpen, setFilterMenuOpen] = useState(false);
 
@@ -223,8 +395,17 @@ function MiruKikuWorkspace() {
   >(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [renameSaving, setRenameSaving] = useState(false);
+  const renameDialog = useDialogFocus({
+    open: Boolean(renamingTarget),
+    initial: 'input',
+    onEscape: () => {
+      if (!renameSaving) setRenamingTarget(null);
+    },
+  });
   const [editingWork, setEditingWork] = useState<WorkDetail | null>(null);
-  const [readerSession, setReaderSession] = useState<ReaderSession | null>(null);
+  const [readerSession, setReaderSession] = useState<ReaderSession | null>(
+    null,
+  );
   const [textPreview, setTextPreview] = useState<TextPreview | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
@@ -310,8 +491,7 @@ function MiruKikuWorkspace() {
       isArchive: onlyArchive ? true : undefined,
       sortBy,
       sortDir,
-      limit: 300,
-      offset: 0,
+      randomSeed: sortBy === 'random' ? randomSeed : undefined,
     };
     if (nav.type === 'workType') {
       q.workType = nav.workType;
@@ -319,12 +499,8 @@ function MiruKikuWorkspace() {
       q.collectionId = nav.collectionId;
     } else if (nav.type === 'recent') {
       q.onlyRecent = true;
-      q.sortBy = 'last_played_at';
-      q.sortDir = 'desc';
     } else if (nav.type === 'favorites') {
-      q.minRating = 5;
-      q.sortBy = 'created_at';
-      q.sortDir = 'desc';
+      q.onlyFavorites = true;
     }
     return q;
   }, [
@@ -341,6 +517,7 @@ function MiruKikuWorkspace() {
     onlyArchive,
     sortBy,
     sortDir,
+    randomSeed,
   ]);
 
   const contentScrollRef = useRef<HTMLDivElement | null>(null);
@@ -350,6 +527,15 @@ function MiruKikuWorkspace() {
 
   const isLocalListView = !selectedWork && isWorksNav(nav);
   const currentNavKey = getNavKey(nav);
+  const queryKey = JSON.stringify([currentNavKey, workQuery]);
+  const page = usePagination(queryKey, 300);
+  const { limit, offset, clamp } = page;
+  const worksKey = queryKey + '/' + offset;
+  const activeWorksKey = useRef(worksKey);
+  useEffect(() => {
+    activeWorksKey.current = worksKey;
+  }, [worksKey]);
+  const [worksError, setWorksError] = useState(false);
   const currentNavOrder = getNavOrderIndex(nav, collections);
   const isDetailView = Boolean(selectedWork);
   const isWorksRoute = !isDetailView && isWorksNav(nav);
@@ -389,11 +575,74 @@ function MiruKikuWorkspace() {
   }
   const viewMotion = routeMotion.motion;
 
-  useEffect(() => {
-    if (contentScrollRef.current) {
-      contentScrollRef.current.scrollTop = 0;
+  const listPosition = useRef<{
+    route: string;
+    top: number;
+    id?: string;
+  } | null>(null);
+  const rememberPosition = useCallback(
+    (id?: number) => {
+      listPosition.current = {
+        route: currentNavKey,
+        top: contentScrollRef.current?.scrollTop || 0,
+        id: id?.toString(),
+      };
+    },
+    [currentNavKey],
+  );
+  useLayoutEffect(() => {
+    const pane = contentScrollRef.current;
+    if (!pane) return;
+    const saved = listPosition.current;
+    if (isDetailView || !saved || saved.route !== currentNavKey) {
+      pane.scrollTop = 0;
+      if (isDetailView)
+        pane
+          .querySelector<HTMLElement>('#btn-detail-back')
+          ?.focus({ preventScroll: true });
+      return;
     }
-  }, [targetRouteKey]);
+    const restore = () => {
+      const target =
+        saved.id &&
+        pane.querySelector<HTMLElement>(
+          '[data-work-id="' + saved.id + '"] .card-detail-link',
+        );
+      if (
+        saved.id &&
+        !target &&
+        !pane.querySelector('article,.empty-state:not([role="status"])')
+      )
+        return false;
+      pane.scrollTop = saved.top;
+      if (target) target.focus({ preventScroll: true });
+      listPosition.current = null;
+      return true;
+    };
+    if (restore()) return;
+    const observer = new MutationObserver(() => {
+      if (restore()) observer.disconnect();
+    });
+    observer.observe(pane, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, [targetRouteKey, currentNavKey, isDetailView]);
+  const [selection, setSelection] = useState<{
+    page: string;
+    ids: number[];
+  } | null>(null);
+  const picking = selection?.ids ?? null;
+  const setPicking = (ids: number[] | null) =>
+    setSelection(ids && { page: worksKey, ids });
+  if (selection && selection.page !== worksKey) setSelection(null);
+  useEffect(() => {
+    if (!filterMenuOpen) return;
+    const outside = (e: PointerEvent) => {
+      if (!(e.target as Element).closest('.filter-popover,#btn-topbar-filters'))
+        setFilterMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', outside);
+    return () => document.removeEventListener('pointerdown', outside);
+  }, [filterMenuOpen]);
 
   useEffect(() => {
     if (!loadingWorks) {
@@ -415,7 +664,9 @@ function MiruKikuWorkspace() {
         api.listCvs(),
         api.listCircles(),
         api.listTags(),
-        api.listWorks({ minRating: 5, limit: 1 }).catch(() => ({ items: [], total: 0 })),
+        api
+          .listWorks({ onlyFavorites: true, limit: 1 })
+          .catch(() => ({ items: [], total: 0 })),
       ]);
       setRoots(r);
       setCollections(c);
@@ -430,37 +681,45 @@ function MiruKikuWorkspace() {
   }, [pushToast]);
 
   const refreshWorks = useCallback(async () => {
+    if (activeWorksKey.current !== worksKey) return;
     const reqId = ++worksReqIdRef.current;
-    const reqNavKey = currentNavKey;
+    if (!isWorksNav(nav)) return;
     setLoadingWorks(true);
     try {
-      const resp = await api.listWorks(workQuery);
+      const resp = await api.listWorks({ ...workQuery, limit, offset });
       if (reqId !== worksReqIdRef.current) return;
+      clamp(resp.total);
+      setWorksError(false);
       setWorks(resp.items);
       setTotalWorks(resp.total);
-      setLoadedWorksKey(reqNavKey);
+      setLoadedWorksKey(worksKey);
     } catch (e) {
       if (reqId !== worksReqIdRef.current) return;
-      setLoadedWorksKey(reqNavKey);
+      setLoadedWorksKey(worksKey);
+      setWorks([]);
+      setTotalWorks(0);
+      setWorksError(true);
       pushToast(`加载作品列表失败：${String(e)}`, 'error');
     } finally {
       if (reqId === worksReqIdRef.current) {
         setLoadingWorks(false);
       }
     }
-  }, [workQuery, currentNavKey, pushToast]);
+  }, [nav, workQuery, worksKey, limit, offset, clamp, pushToast]);
 
   const refreshSelectedWork = useCallback(async () => {
-    if (!selectedWorkId) return;
+    if (!selectedWorkId || activeDetail.current !== selectedWorkId) return;
+    const request = ++detailRequest.current;
     try {
       const detail = await api.getWorkDetail(selectedWorkId);
+      if (request !== detailRequest.current) return;
       setSelectedWork(detail);
     } catch (e) {
+      if (request !== detailRequest.current) return;
       pushToast(`加载作品详情失败：${String(e)}`, 'error');
       setSelectedWorkId(null);
-      setSelectedWork(null);
     }
-  }, [selectedWorkId, pushToast]);
+  }, [selectedWorkId, pushToast, setSelectedWorkId]);
 
   const refreshAll = useCallback(async () => {
     await Promise.all([
@@ -470,6 +729,9 @@ function MiruKikuWorkspace() {
     ]);
     bumpHome();
   }, [refreshMetadataShell, refreshWorks, refreshSelectedWork, bumpHome]);
+
+  const prevFetchRunningRef = useRef(false);
+  const lastFetchRefreshCompletedRef = useRef(0);
 
   // Initial load
   useEffect(() => {
@@ -505,38 +767,46 @@ function MiruKikuWorkspace() {
     void refreshMetadataShell();
   }, [refreshMetadataShell]);
 
-  const refreshAllRef = useRef(refreshAll);
-  refreshAllRef.current = refreshAll;
-  const prevFetchRunningRef = useRef(false);
-  const lastFetchRefreshCompletedRef = useRef(0);
+  const refreshOnMetadata = useEffectEvent(() => {
+    void refreshAll();
+  });
+  const refreshOnDownload = useEffectEvent(() => {
+    void refreshMetadataShell();
+    void refreshWorks();
+    bumpHome();
+  });
 
   // Listen to native Tauri events for DLsite auth completion, download progress, & metadata fetch queue
   useEffect(() => {
-    let unsubAuth: (() => void) | undefined;
-    let unsubDl: (() => void) | undefined;
-    let unsubMeta: (() => void) | undefined;
+    let disposed = false;
+    const listeners: Array<() => void> = [];
+    const register = (unlisten: () => void) => {
+      if (disposed) unlisten();
+      else listeners.push(unlisten);
+    };
 
     void listenTauriEvent<DlsiteAccountStatus>(
       'dlsite:auth-updated',
       (status) => {
+        if (disposed) return;
         setDlsiteAccount(status);
         if (status.loggedIn) {
-          pushToast('DLsite 登录成功，可前往「DLsite 已购」同步作品', 'success');
+          pushToast(
+            'DLsite 登录成功，可前往「DLsite 已购」同步作品',
+            'success',
+          );
         }
       },
-    ).then((u) => {
-      unsubAuth = u;
-    });
+    ).then(register);
 
     void listenTauriEvent<DownloadTaskState>(
       'dlsite:download-progress',
       (task) => {
+        if (disposed) return;
         setDlsiteDownloads((prev) => ({ ...prev, [task.workCode]: task }));
         if (task.status === 'completed') {
           pushToast(`下载并入库完成：${task.workCode}`, 'success');
-          void refreshMetadataShell();
-          void refreshWorks();
-          bumpHome();
+          refreshOnDownload();
         } else if (task.status === 'failed') {
           pushToast(
             `下载失败 ${task.workCode}：${task.error || '未知错误'}`,
@@ -544,13 +814,12 @@ function MiruKikuWorkspace() {
           );
         }
       },
-    ).then((u) => {
-      unsubDl = u;
-    });
+    ).then(register);
 
     void listenTauriEvent<MetadataFetchProgress>(
       'metadata:fetch-progress',
       (progress) => {
+        if (disposed) return;
         setMetadataProgress(progress);
         const wasRunning = prevFetchRunningRef.current;
         prevFetchRunningRef.current = progress.running;
@@ -558,11 +827,11 @@ function MiruKikuWorkspace() {
         if (progress.running) {
           if (progress.completed - lastFetchRefreshCompletedRef.current >= 5) {
             lastFetchRefreshCompletedRef.current = progress.completed;
-            void refreshAllRef.current();
+            refreshOnMetadata();
           }
         } else if (wasRunning) {
           lastFetchRefreshCompletedRef.current = 0;
-          void refreshAllRef.current();
+          refreshOnMetadata();
           if (progress.cancelled) {
             pushToast(
               `已停止获取 DLsite 资料（已完成 ${progress.completed}/${progress.total}，成功 ${progress.succeeded}）`,
@@ -571,21 +840,20 @@ function MiruKikuWorkspace() {
           } else if (progress.total > 0) {
             pushToast(
               `DLsite 资料获取完成：成功 ${progress.succeeded}，失败 ${progress.failed}`,
-              progress.failed > 0 && progress.succeeded === 0 ? 'error' : 'success',
+              progress.failed > 0 && progress.succeeded === 0
+                ? 'error'
+                : 'success',
             );
           }
         }
       },
-    ).then((u) => {
-      unsubMeta = u;
-    });
+    ).then(register);
 
     return () => {
-      unsubAuth?.();
-      unsubDl?.();
-      unsubMeta?.();
+      disposed = true;
+      listeners.forEach((unlisten) => unlisten());
     };
-  }, [pushToast, refreshMetadataShell, refreshWorks, bumpHome]);
+  }, [pushToast]);
 
   const handleStartMetadataFetch = useCallback(async () => {
     try {
@@ -594,7 +862,10 @@ function MiruKikuWorkspace() {
       prevFetchRunningRef.current = progress.running;
       lastFetchRefreshCompletedRef.current = 0;
       if (progress.total > 0) {
-        pushToast(`已启动获取 DLsite 资料（共 ${progress.total} 部作品）`, 'info');
+        pushToast(
+          `已启动获取 DLsite 资料（共 ${progress.total} 部作品）`,
+          'info',
+        );
       } else {
         pushToast('当前没有待获取资料的作品', 'info');
       }
@@ -614,9 +885,7 @@ function MiruKikuWorkspace() {
   }, [pushToast]);
 
   const openRenameDialog = useCallback(
-    (
-      target: NonNullable<typeof renamingTarget>,
-    ) => {
+    (target: NonNullable<typeof renamingTarget>) => {
       setRenamingTarget(target);
       setRenameDraft(target.title);
     },
@@ -637,7 +906,7 @@ function MiruKikuWorkspace() {
           renamingTarget.workId,
           nextValue,
         );
-        if (selectedWork?.id === updated.id) setSelectedWork(updated);
+        if (activeDetail.current === updated.id) setSelectedWork(updated);
         player.updateWork(updated);
       } else {
         await api.updateDlsitePurchaseTitle(renamingTarget.workCode, nextValue);
@@ -658,72 +927,141 @@ function MiruKikuWorkspace() {
   };
 
   useEffect(() => {
-    if (
-      nav.type !== 'home' &&
-      nav.type !== 'search' &&
-      nav.type !== 'facet' &&
-      nav.type !== 'dlsitePurchases'
-    ) {
+    if (selectedWorkId === null) void refreshWorks();
+    else worksReqIdRef.current++;
+  }, [selectedWorkId, refreshWorks]);
+
+  useEffect(() => {
+    if (selectedWorkId !== null) void refreshSelectedWork();
+  }, [selectedWorkId, refreshSelectedWork]);
+
+  const refreshAfterTrackChange = useEffectEvent(() => {
+    void refreshWorks();
+    bumpHome();
+  });
+  const playingUrl = player.currentTrack?.mediaUrl;
+  useEffect(() => {
+    if (!playingUrl) return;
+    const id = window.setTimeout(refreshAfterTrackChange, 450);
+    return () => window.clearTimeout(id);
+  }, [playingUrl]);
+
+  const favorites = useFavoriteState({
+    refresh: () => {
       void refreshWorks();
-    }
-  }, [nav, refreshWorks]);
+      void refreshMetadataShell();
+      bumpHome();
+    },
+    notify: pushToast,
+  });
 
-  useEffect(() => {
-    if (selectedWorkId !== null) {
-      void refreshSelectedWork();
-    } else {
-      setSelectedWork(null);
-      if (
-        nav.type !== 'home' &&
-        nav.type !== 'search' &&
-        nav.type !== 'facet' &&
-        nav.type !== 'dlsitePurchases'
-      ) {
-        void refreshWorks();
+  const handleOpenWork = useCallback(
+    (work: WorkSummary) => {
+      rememberPosition(work.id);
+      setForwardWork(null);
+      if ((work.isCloudOnly || work.id <= 0) && work.workCode) {
+        setSelectedWorkId(null);
+        setFocusCloudWorkCode(work.workCode);
+        setNav({ type: 'dlsitePurchases' });
+        return;
       }
-    }
-  }, [selectedWorkId, refreshSelectedWork, nav.type, refreshWorks]);
+      setSelectedWorkId(work.id);
+    },
+    [setSelectedWorkId, rememberPosition, setNav],
+  );
 
-  useEffect(() => {
-    if (player.currentTrack) {
-      const id = window.setTimeout(() => {
-        void refreshWorks();
-        bumpHome();
-      }, 450);
-      return () => window.clearTimeout(id);
-    }
-  }, [player.currentTrack?.id, refreshWorks, bumpHome]);
-
-  const handleOpenWork = useCallback((work: WorkSummary) => {
-    if (work.isCloudOnly && work.workCode) {
+  const handleOpenCloudWork = useCallback(
+    (workCode: string) => {
       setSelectedWorkId(null);
-      setSelectedWork(null);
-      setFocusCloudWorkCode(work.workCode);
+      setFocusCloudWorkCode(workCode);
       setNav({ type: 'dlsitePurchases' });
-      return;
-    }
-    setSelectedWorkId(work.id);
-  }, []);
+    },
+    [setSelectedWorkId, setNav],
+  );
 
-  const handleOpenCloudWork = useCallback((workCode: string) => {
-    setSelectedWorkId(null);
-    setSelectedWork(null);
-    setFocusCloudWorkCode(workCode);
-    setNav({ type: 'dlsitePurchases' });
-  }, []);
+  const { playTrack } = player;
+  const handleQuickAction = useCallback(
+    async (work: WorkSummary) => {
+      if (work.workType === 'game' || work.workType === 'mixed') {
+        handleOpenWork(work);
+        return;
+      }
+      const request = ++quickRequest.current;
+      try {
+        if ((work.isCloudOnly || work.id <= 0) && work.workCode) {
+          if (work.workType !== 'audio') {
+            handleOpenWork(work);
+            return;
+          }
+          const tree = await api.dlsiteGetPlayFiles(work.workCode);
+          if (request !== quickRequest.current) return;
+          if (tree.workCode.toUpperCase() !== work.workCode.toUpperCase()) {
+            throw new Error('返回的文件清单不属于当前作品');
+          }
+          const queue = audioVersions(tree.files)[0]?.tracks;
+          if (!tree.playable || !queue?.length) {
+            handleOpenWork(work);
+            pushToast(tree.message || '没有可在线播放的音轨', 'info');
+            return;
+          }
+          playTrack(
+            {
+              ...work,
+              id: 0,
+              sourcePath: 'dlsite-play://' + work.workCode,
+              files: tree.files,
+              notes: '',
+              sampleImages: [],
+              launchTarget: null,
+              illustrators: [],
+              scenarios: [],
+              description: null,
+            },
+            queue[0],
+            queue,
+            0,
+          );
+          return;
+        }
+        const detail = await api.getWorkDetail(work.id);
+        if (request !== quickRequest.current) return;
+        const queue = preferredVersion(
+          audioVersions(detail.files),
+          detail.lastTrackId,
+        )?.tracks;
+        const pdfs = detail.files.filter((f) => !f.isDir && f.kind === 'pdf');
+        const imgs = detail.files.filter((f) => !f.isDir && f.kind === 'image');
 
-  const handleQuickAction = async (work: WorkSummary) => {
-    if (work.isCloudOnly && work.workCode) {
-      handleOpenWork(work);
-      return;
-    }
-    try {
-      const detail = await api.getWorkDetail(work.id);
-      const audios = detail.files.filter((f) => !f.isDir && f.kind === 'audio');
-      const pdfs = detail.files.filter((f) => !f.isDir && f.kind === 'pdf');
-      const imgs = detail.files.filter((f) => !f.isDir && f.kind === 'image');
+        if (work.workType === 'comic') {
+          if (pdfs.length > 0) {
+            setReaderSession({ mode: 'pdf', work: detail, pdfEntry: pdfs[0] });
+            return;
+          }
+          if (imgs.length > 0) {
+            setReaderSession({
+              mode: 'images',
+              work: detail,
+              images: imgs,
+              startIndex: imageResumeIndex(imgs, detail.lastTrackId),
+            });
+            return;
+          }
+        }
 
-      if (work.workType === 'comic') {
+        if (queue?.length) {
+          const resumeTrack =
+            queue.find((f) => f.id === detail.lastTrackId) ?? queue[0];
+          playTrack(
+            detail,
+            resumeTrack,
+            queue,
+            resumeTrack.id === detail.lastTrackId
+              ? detail.lastPositionSec
+              : resumeTrack.lastPosition,
+          );
+          return;
+        }
+
         if (pdfs.length > 0) {
           setReaderSession({ mode: 'pdf', work: detail, pdfEntry: pdfs[0] });
           return;
@@ -733,51 +1071,19 @@ function MiruKikuWorkspace() {
             mode: 'images',
             work: detail,
             images: imgs,
-            startIndex: 0,
+            startIndex: imageResumeIndex(imgs, detail.lastTrackId),
           });
           return;
         }
-      }
 
-      if (audios.length > 0) {
-        const resumeTrack =
-          audios.find((f) => f.id === detail.lastTrackId) || audios[0];
-        const queue = getSiblingEntriesByKind(
-          detail.files,
-          resumeTrack,
-          'audio',
-        );
-        player.playTrack(
-          detail,
-          resumeTrack,
-          queue,
-          resumeTrack.id === detail.lastTrackId
-            ? detail.lastPositionSec
-            : resumeTrack.lastPosition,
-        );
-        return;
+        setSelectedWorkId(work.id);
+        setSelectedWork(detail);
+      } catch (e) {
+        if (request === quickRequest.current) pushToast(String(e), 'error');
       }
-
-      if (pdfs.length > 0) {
-        setReaderSession({ mode: 'pdf', work: detail, pdfEntry: pdfs[0] });
-        return;
-      }
-      if (imgs.length > 0) {
-        setReaderSession({
-          mode: 'images',
-          work: detail,
-          images: imgs,
-          startIndex: 0,
-        });
-        return;
-      }
-
-      setSelectedWorkId(work.id);
-      setSelectedWork(detail);
-    } catch (e) {
-      pushToast(String(e), 'error');
-    }
-  };
+    },
+    [handleOpenWork, playTrack, pushToast, setSelectedWorkId],
+  );
 
   // Idle floating capsule Play button resumes most recently played audio work
   const handleResumeLastAudio = useCallback(async () => {
@@ -802,14 +1108,17 @@ function MiruKikuWorkspace() {
         target = anyAudio.items[0];
       }
       if (!target) {
-        pushToast('暂无可播放的音声作品，请先添加本地目录或登录 DLsite', 'info');
+        pushToast(
+          '暂无可播放的音声作品，请先添加本地目录或登录 DLsite',
+          'info',
+        );
         return;
       }
       await handleQuickAction(target);
     } catch (e) {
       pushToast(`续播失败：${String(e)}`, 'error');
     }
-  }, [pushToast]);
+  }, [handleQuickAction, pushToast]);
 
   const handleOpenTextViewer = async (entry: MediaEntry) => {
     try {
@@ -831,7 +1140,7 @@ function MiruKikuWorkspace() {
   const handleWorkContextMenu = useCallback(
     (e: React.MouseEvent, work: WorkSummary) => {
       const isCloud = Boolean(work.isCloudOnly);
-      const isFav = work.userRating >= 5;
+      const isFav = favorites.keys.has(favoriteKey(work));
       const items: ContextMenuItem[] = [
         {
           id: 'play',
@@ -877,27 +1186,13 @@ function MiruKikuWorkspace() {
         },
       ];
 
+      items.push({
+        id: 'fav',
+        label: isFav ? '取消喜爱' : '加入我的喜爱',
+        icon: <Heart size={14} fill={isFav ? 'currentColor' : 'none'} />,
+        onSelect: () => void favorites.save([work], !isFav),
+      });
       if (!isCloud) {
-        items.push({
-          id: 'fav',
-          label: isFav ? '取消喜爱作品' : '加入喜爱作品',
-          icon: <Star size={13} fill={isFav ? 'currentColor' : 'none'} />,
-          onSelect: () => {
-            void api
-              .updateWorkMetadata(work.id, { userRating: isFav ? 0 : 5 })
-              .then((updated) => {
-                if (selectedWork?.id === updated.id) setSelectedWork(updated);
-                player.updateWork(updated);
-                void refreshAll();
-                pushToast(
-                  isFav ? '已从「喜爱作品」移除' : '已加入「喜爱作品」',
-                  'success',
-                );
-              })
-              .catch((err) => pushToast(String(err), 'error'));
-          },
-        });
-
         if (collections.length > 0) {
           items.push({
             id: 'collections',
@@ -991,7 +1286,8 @@ function MiruKikuWorkspace() {
           id: 'open-dlsite',
           label: '打开 DLsite 商品原页',
           icon: <ExternalLink size={13} />,
-          onSelect: () => void api.openExternalUrl(dlsiteWorkUrl(work.workCode!)),
+          onSelect: () =>
+            void api.openExternalUrl(dlsiteWorkUrl(work.workCode!)),
         });
       }
 
@@ -1021,14 +1317,24 @@ function MiruKikuWorkspace() {
             icon: <Trash2 size={13} />,
             danger: true,
             onSelect: () => {
+              if (
+                !window.confirm(
+                  '从媒体库移除《' +
+                    work.title +
+                    '》？本地文件会保留，个人笔记和进度将被移除。',
+                )
+              )
+                return;
               void api
                 .deleteWork(work.id)
                 .then(() => {
-                  if (selectedWorkId === work.id) {
+                  if (activeDetail.current === work.id) {
                     setSelectedWorkId(null);
-                    setSelectedWork(null);
+                    void refreshMetadataShell();
+                    bumpHome();
+                  } else {
+                    void refreshAll();
                   }
-                  void refreshAll();
                   pushToast('已从媒体库移除记录', 'info');
                 })
                 .catch((err) => pushToast(String(err), 'error'));
@@ -1041,16 +1347,17 @@ function MiruKikuWorkspace() {
     },
     [
       collections,
+      favorites,
       copyText,
       handleOpenWork,
       handleQuickAction,
       openMenu,
       openRenameDialog,
-      player,
       pushToast,
       refreshAll,
-      selectedWork?.id,
-      selectedWorkId,
+      setSelectedWorkId,
+      refreshMetadataShell,
+      bumpHome,
       settings.downloadDir,
     ],
   );
@@ -1153,6 +1460,8 @@ function MiruKikuWorkspace() {
     [
       copyText,
       handleOpenCloudWork,
+      setNav,
+      setSelectedWorkId,
       openMenu,
       openRenameDialog,
       pushToast,
@@ -1161,87 +1470,20 @@ function MiruKikuWorkspace() {
     ],
   );
 
-  // Sync playback state & progress to Windows 10/11 taskbar thumbnail toolbar + icon progress
-  const lastTaskbarSyncRef = useRef<{
-    hasTrack: boolean;
-    isPlaying: boolean;
-    trackId: number | null;
-    sentAt: number;
-    ratio: number;
-  }>({
-    hasTrack: false,
-    isPlaying: false,
-    trackId: null,
-    sentAt: 0,
-    ratio: 0,
-  });
-
-  useEffect(() => {
-    const hasTrack = Boolean(player.currentTrack && player.work);
-    const ratio =
-      hasTrack && player.duration > 0
-        ? Math.min(1, Math.max(0, player.currentTime / player.duration))
-        : 0;
-    const now = Date.now();
-    const prev = lastTaskbarSyncRef.current;
-    const trackId = player.currentTrack?.id ?? null;
-    const stateChanged =
-      prev.hasTrack !== hasTrack ||
-      prev.isPlaying !== player.isPlaying ||
-      prev.trackId !== trackId;
-    const ratioJumped = Math.abs(prev.ratio - ratio) >= 0.04;
-    if (!stateChanged && !ratioJumped && now - prev.sentAt < 900) return;
-
-    lastTaskbarSyncRef.current = {
-      hasTrack,
-      isPlaying: player.isPlaying,
-      trackId,
-      sentAt: now,
-      ratio,
-    };
-    void api.updateTaskbarPlayback({
-      hasTrack,
-      isPlaying: player.isPlaying,
-      progressRatio: ratio,
-      title:
-        hasTrack && player.currentTrack
-          ? player.currentTrack.name
-          : null,
-    });
-  }, [
-    player.currentTrack,
-    player.work,
-    player.isPlaying,
-    player.currentTime,
-    player.duration,
-  ]);
-
   // Listen to native Windows taskbar thumbnail buttons & global hotkeys
-  const nativeActionsRef = useRef({
-    togglePlay: () => {},
-    prev: () => {},
-    next: () => {},
-  });
-  nativeActionsRef.current = {
-    togglePlay: () => {
+  const onNativeAction = useEffectEvent((action: string) => {
+    if (action === 'toggle_play') {
       if (player.currentTrack) player.togglePlay();
       else void handleResumeLastAudio();
-    },
-    prev: () => {
-      if (player.currentTrack) player.playPrev();
-    },
-    next: () => {
-      if (player.currentTrack) player.playNext();
-    },
-  };
+    } else if (action === 'prev' && player.currentTrack) player.playPrev();
+    else if (action === 'next' && player.currentTrack) player.playNext();
+  });
 
   useEffect(() => {
     let disposed = false;
     let unsub: (() => void) | undefined;
     void listenTauriEvent<string>('player:native-action', (action) => {
-      if (action === 'toggle_play') nativeActionsRef.current.togglePlay();
-      else if (action === 'prev') nativeActionsRef.current.prev();
-      else if (action === 'next') nativeActionsRef.current.next();
+      if (!disposed) onNativeAction(action);
     }).then((u) => {
       if (disposed) {
         u();
@@ -1291,13 +1533,16 @@ function MiruKikuWorkspace() {
       if (!combo) return;
 
       // Always allow focusSearch shortcut (default Ctrl+K)
-      if (effectiveShortcuts.focusSearch && combo === effectiveShortcuts.focusSearch) {
+      if (
+        effectiveShortcuts.focusSearch &&
+        combo === effectiveShortcuts.focusSearch
+      ) {
         e.preventDefault();
         setSelectedWorkId(null);
-        setSelectedWork(null);
+        player.setDrawerOpen?.(false);
         setNav({ type: 'search' });
         window.setTimeout(() => {
-          document.getElementById('dedicated-search-input')?.focus();
+          document.getElementById('global-search-input')?.focus();
         }, 40);
         return;
       }
@@ -1306,6 +1551,15 @@ function MiruKikuWorkspace() {
 
       const match = (id: keyof typeof effectiveShortcuts) =>
         Boolean(effectiveShortcuts[id] && effectiveShortcuts[id] === combo);
+
+      if (
+        (combo === 'Space' || combo === 'Enter') &&
+        target instanceof HTMLElement &&
+        target.closest(
+          'button, a[href], summary, [role="button"], [role="menuitem"]',
+        )
+      )
+        return;
 
       if (match('togglePlay')) {
         e.preventDefault();
@@ -1330,10 +1584,14 @@ function MiruKikuWorkspace() {
       } else if (match('volumeUp')) {
         e.preventDefault();
         if (player.muted) player.toggleMute();
-        player.setVolume(Math.min(1.5, Number((player.volume + 0.05).toFixed(2))));
+        player.setVolume(
+          Math.min(1.5, Number((player.volume + 0.05).toFixed(2))),
+        );
       } else if (match('volumeDown')) {
         e.preventDefault();
-        player.setVolume(Math.max(0, Number((player.volume - 0.05).toFixed(2))));
+        player.setVolume(
+          Math.max(0, Number((player.volume - 0.05).toFixed(2))),
+        );
       } else if (match('toggleMute')) {
         e.preventDefault();
         player.toggleMute();
@@ -1347,7 +1605,9 @@ function MiruKikuWorkspace() {
         if (!player.drawerOpen) {
           player.openDrawer('lyrics');
         } else {
-          player.setDrawerTab(player.drawerTab === 'lyrics' ? 'none' : 'lyrics');
+          player.setDrawerTab(
+            player.drawerTab === 'lyrics' ? 'none' : 'lyrics',
+          );
         }
       } else if (match('toggleSidebar')) {
         e.preventDefault();
@@ -1374,6 +1634,8 @@ function MiruKikuWorkspace() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     effectiveShortcuts,
+    setNav,
+    setSelectedWorkId,
     editingWork,
     handleResumeLastAudio,
     openSettings,
@@ -1390,8 +1652,9 @@ function MiruKikuWorkspace() {
     value: string,
   ) => {
     setSelectedWorkId(null);
-    setSelectedWork(null);
     setNav({ type: 'all' });
+    setSearch('');
+    clearFacetFilters();
     setActiveCv(facet === 'cv' ? value : null);
     setActiveCircle(facet === 'circle' ? value : null);
     setActiveTag(facet === 'tag' ? value : null);
@@ -1399,11 +1662,7 @@ function MiruKikuWorkspace() {
 
   const handleToggleTheme = async () => {
     const nextTheme: AppSettings['theme'] =
-      settings.theme === 'system'
-        ? 'light'
-        : settings.theme === 'light'
-          ? 'dark'
-          : 'system';
+      document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
     const next: AppSettings = {
       ...settings,
       theme: nextTheme,
@@ -1425,6 +1684,13 @@ function MiruKikuWorkspace() {
   };
 
   const handleDeleteCollection = async (id: number) => {
+    const name = collections.find((c) => c.id === id)?.name;
+    if (
+      !window.confirm(
+        '删除收藏夹「' + (name || '') + '」？其中的作品会保留在媒体库。',
+      )
+    )
+      return;
     try {
       await api.deleteCollection(id);
       if (nav.type === 'collection' && nav.collectionId === id) {
@@ -1476,9 +1742,10 @@ function MiruKikuWorkspace() {
   const hasExtraFilters = activeFilterCount > 0;
 
   const sectionHeading = useMemo(() => {
+    if (nav.type === 'tasks') return '任务中心';
     if (nav.type === 'home') return '主页';
     if (nav.type === 'search') return '搜索';
-    if (nav.type === 'favorites') return '喜爱作品';
+    if (nav.type === 'favorites') return '我的喜爱';
     if (nav.type === 'dlsitePurchases') return 'DLsite 已购';
     if (nav.type === 'facet') {
       if (nav.facet === 'cv') return '声优索引';
@@ -1489,7 +1756,7 @@ function MiruKikuWorkspace() {
     if (nav.type === 'workType') {
       if (nav.workType === 'audio') return '音声 / ASMR';
       if (nav.workType === 'comic') return '漫画 / CG / PDF';
-      return '游戏 / 综合归档';
+      return nav.workType === 'mixed' ? '其他资源' : '游戏';
     }
     if (nav.type === 'collection') {
       return (
@@ -1500,7 +1767,7 @@ function MiruKikuWorkspace() {
   }, [nav, collections]);
 
   const headingCount = useMemo(() => {
-    if (selectedWork) return null;
+    if (selectedWork || nav.type === 'tasks') return null;
     if (nav.type === 'home' || nav.type === 'search') return null;
     if (nav.type === 'dlsitePurchases') return dlsiteAccount.purchaseCount;
     if (nav.type === 'facet') {
@@ -1521,935 +1788,1222 @@ function MiruKikuWorkspace() {
     totalWorks,
   ]);
 
+  const scope =
+    selectedWork ||
+    nav.type === 'home' ||
+    nav.type === 'tasks' ||
+    nav.type === 'search'
+      ? 'global'
+      : nav.type === 'dlsitePurchases'
+        ? 'purchases'
+        : nav.type === 'facet'
+          ? 'facet'
+          : 'library';
   const activeSearchValue =
-    nav.type === 'dlsitePurchases'
+    scope === 'purchases'
       ? dlsiteSearch
-      : nav.type === 'facet'
+      : scope === 'facet'
         ? facetSearch
-        : search;
-
-  const activeSearchPlaceholder =
-    nav.type === 'dlsitePurchases'
-      ? '搜索已购 RJ/BJ/VJ 号、标题、社团、声优...'
-      : nav.type === 'facet'
-        ? '筛选当前索引名称...'
-        : '搜索当前视图...';
-
-  const handleSearchChange = (val: string) => {
-    if (nav.type === 'dlsitePurchases') {
-      setDlsiteSearch(val);
-    } else if (nav.type === 'facet') {
-      setFacetSearch(val);
-    } else {
-      setSearch(val);
-      if (selectedWorkId !== null) {
-        setSelectedWorkId(null);
-        setSelectedWork(null);
-      }
+        : scope === 'global'
+          ? !selectedWork && nav.type === 'search'
+            ? dedicatedSearchQuery
+            : ''
+          : search;
+  const handleSearchChange = (value: string) => {
+    if (scope === 'purchases') {
+      cancelQuickAction();
+      setFocusCloudWorkCode(null);
+      setDlsiteSearch(value);
+    } else if (scope === 'facet') setFacetSearch(value);
+    else if (scope === 'library') setSearch(value);
+    else {
+      setSelectedWorkId(null);
+      setDedicatedSearchQuery(value);
+      setNav({ type: 'search' });
     }
   };
-
-  const isMinimalHeader =
-    !selectedWork && (nav.type === 'home' || nav.type === 'search');
-
+  function travel(forward = false) {
+    setFilterMenuOpen(false);
+    if (!forward && selectedWorkId) {
+      setForwardWork(selectedWorkId);
+      setSelectedWorkId(null);
+      return;
+    }
+    if (forward && forwardWork) {
+      rememberPosition(forwardWork);
+      setSelectedWorkId(forwardWork);
+      setForwardWork(null);
+      return;
+    }
+    const step = (forward ? future : previous).at(-1);
+    if (step) {
+      if (forward) {
+        setFuture((a) => a.slice(0, -1));
+        setPrevious((a) => [...a, nav]);
+      } else {
+        setPrevious((a) => a.slice(0, -1));
+        setFuture((a) => [...a, nav]);
+      }
+      setSelectedWorkId(null);
+      setForwardWork(null);
+      navigate(step);
+    }
+  }
+  const selectedItems = works.filter((w) => picking?.includes(w.id));
+  async function batch(action: 'like' | 'download' | number) {
+    const targets = selectedItems.filter(
+      (w) =>
+        action === 'like' ||
+        (action === 'download' ? w.isCloudOnly && w.workCode : !w.isCloudOnly),
+    );
+    if (!targets.length) {
+      pushToast('没有适用于此操作的作品', 'info');
+      return;
+    }
+    setBatchBusy(true);
+    let completed = 0;
+    try {
+      if (action === 'like') {
+        if (await favorites.save(targets, true)) setPicking(null);
+        return;
+      }
+      for (const work of targets) {
+        if (action === 'download') {
+          const task = await api.dlsiteStartDownload(
+            work.workCode!,
+            settings.downloadDir.trim() || undefined,
+          );
+          setDlsiteDownloads((prev) => ({ ...prev, [task.workCode]: task }));
+        } else if (!work.collections.includes(action))
+          await api.toggleWorkInCollection(action, work.id, true);
+        completed++;
+      }
+      pushToast(
+        (action === 'download' ? '已加入下载队列 ' : '已加入收藏夹 ') +
+          completed +
+          ' 部',
+        'success',
+      );
+      setPicking(null);
+    } catch (e) {
+      pushToast('已完成 ' + completed + ' 部，' + String(e), 'error');
+    } finally {
+      setBatchBusy(false);
+      if (typeof action === 'number') void refreshAll();
+    }
+  }
+  const sources: Record<string, string> = {
+    all: '全部',
+    local_only: '本地',
+    cloud_only: '云端',
+    sub: '含字幕',
+    downloaded: '已下载',
+    dlsite: 'DLsite',
+    local: '纯本地',
+  };
   return (
-    <div
-      className={`app-shell has-capsule ${
-        sidebarCollapsed ? 'sidebar-collapsed' : ''
-      }`}
+    <AppearanceContext.Provider
+      value={{ options: appearance, change: changeAppearance }}
     >
-      <WindowControls
-        darkOverlay={player.drawerOpen || Boolean(readerSession)}
-      />
+      <Favorites.Provider value={favorites}>
+        <div
+          className={`app-shell ${appearance.dock === 'fixed' ? 'has-dock' : 'has-capsule'} ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}
+          data-density={appearance.density}
+          data-code={appearance.showCode}
+          data-oled={appearance.oled}
+        >
+          <WindowControls
+            darkOverlay={player.drawerOpen || Boolean(readerSession)}
+          />
 
-      <Sidebar
-        active={nav}
-        stats={stats}
-        collections={collections}
-        dlsiteAccount={dlsiteAccount}
-        theme={settings.theme}
-        favoritesCount={favoritesCount}
-        metadataProgress={metadataProgress}
-        collapsed={sidebarCollapsed}
-        onNavigate={(next) => {
-          setNav(next);
-          setSelectedWorkId(null);
-          setSelectedWork(null);
-          setFilterMenuOpen(false);
-        }}
-        onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
-        onOpenMediaSettings={() => openSettings('media')}
-        onOpenSettings={() => openSettings('general')}
-        onToggleTheme={() => void handleToggleTheme()}
-        onCreateCollection={handleCreateCollection}
-        onDeleteCollection={handleDeleteCollection}
-      />
+          <Sidebar
+            active={nav}
+            stats={stats}
+            collections={collections}
+            dlsiteAccount={dlsiteAccount}
+            theme={settings.theme}
+            favoritesCount={favoritesCount}
+            metadataProgress={metadataProgress}
+            collapsed={sidebarCollapsed}
+            activeDownloads={
+              Object.values(dlsiteDownloads).filter(running).length
+            }
+            onNavigate={(next) => {
+              setNav(next);
+              setSelectedWorkId(null);
+              setFilterMenuOpen(false);
+            }}
+            onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
+            onOpenMediaSettings={() => openSettings('media')}
+            onOpenSettings={() => openSettings('general')}
+            onToggleTheme={() => void handleToggleTheme()}
+            onCreateCollection={handleCreateCollection}
+            onDeleteCollection={handleDeleteCollection}
+          />
 
-      <main className="main-pane">
-        {/* Minimalist Header on Home / Search (Screenshot 2), Context Header elsewhere */}
-        {isMinimalHeader ? (
-          <header
-            key="minimal"
-            className="minimal-header header-enter"
-            data-tauri-drag-region
-          >
-            {sidebarCollapsed && (
+          <main className="main-pane">
+            <header className="library-toolbar" data-tauri-drag-region>
               <button
-                id="btn-reopen-sidebar"
-                type="button"
-                className="sidebar-reopen-btn"
-                title="展开侧边栏"
-                aria-label="展开侧边栏"
-                onClick={() => setSidebarCollapsed(false)}
+                aria-label="后退"
+                disabled={!selectedWorkId && !previous.length}
+                onClick={() => travel()}
               >
-                <PanelLeftOpen size={17} />
+                <ChevronLeft size={21} />
               </button>
-            )}
-            <h1
-              key={sectionHeading}
-              className="minimal-header-title header-title-swap"
-              data-tauri-drag-region
-            >
-              {sectionHeading}
-            </h1>
-          </header>
-        ) : (
-          <header
-            key="topbar"
-            className="topbar header-enter"
-            data-tauri-drag-region
-          >
-            <div className="topbar-leading" data-tauri-drag-region>
-              {sidebarCollapsed && (
-                <button
-                  id="btn-reopen-sidebar"
-                  type="button"
-                  className="sidebar-reopen-inline"
-                  title="展开侧边栏"
-                  aria-label="展开侧边栏"
-                  onClick={() => setSidebarCollapsed(false)}
-                >
-                  <PanelLeftOpen size={16} />
-                </button>
-              )}
-              <div className="topbar-title-group" data-tauri-drag-region>
-                <h1
-                  key={selectedWork ? `w-${selectedWork.id}` : sectionHeading}
-                  className="topbar-title header-title-swap"
-                  data-tauri-drag-region
-                >
-                  {selectedWork ? selectedWork.title : sectionHeading}
-                </h1>
-                {headingCount !== null && (
-                  <span className="topbar-count" data-tauri-drag-region>
-                    {headingCount}
-                  </span>
-                )}
-              </div>
-            </div>
-
-            {!selectedWork && (
-              <div className="search-box">
-                <Search size={14} />
+              <button
+                aria-label="前进"
+                disabled={!forwardWork && !future.length}
+                onClick={() => travel(true)}
+              >
+                <ChevronRight size={21} />
+              </button>
+              <label className="unified-search">
+                <Search size={16} />
                 <input
                   id="global-search-input"
                   type="text"
-                  className="search-input"
-                  placeholder={activeSearchPlaceholder}
+                  aria-label="搜索作品"
+                  placeholder={
+                    scope === 'purchases'
+                      ? '搜索已购作品、社团或声优'
+                      : scope === 'facet'
+                        ? '筛选当前索引'
+                        : scope === 'library' && nav.type !== 'all'
+                          ? '搜索当前分类'
+                          : '搜索作品、声优、社团或作品号'
+                  }
                   value={activeSearchValue}
                   onChange={(e) => handleSearchChange(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      if (activeSearchValue) handleSearchChange('');
+                      else e.currentTarget.blur();
+                    }
+                  }}
                 />
-                {activeSearchValue && (
+                {activeSearchValue ? (
                   <button
-                    type="button"
-                    className="search-clear"
                     aria-label="清空搜索"
                     onClick={() => handleSearchChange('')}
                   >
-                    <X size={13} />
+                    <X size={14} />
                   </button>
+                ) : (
+                  <kbd>
+                    {formatShortcutLabel(effectiveShortcuts.focusSearch || '')}
+                  </kbd>
                 )}
-              </div>
-            )}
+              </label>
+              <button
+                className="toggle-theme"
+                title="切换深浅主题"
+                aria-label="切换深浅主题"
+                onClick={() => void handleToggleTheme()}
+              >
+                <Sun size={18} />
+                <Moon size={18} />
+              </button>
+            </header>
+            {!selectedWork && nav.type !== 'dlsitePurchases' && (
+              <div className="library-heading">
+                <h1>{sectionHeading}</h1>
+                {headingCount !== null && (
+                  <span>
+                    {headingCount}
+                    {isLocalListView ? ' 部' : ''}
+                  </span>
+                )}
+                <div className="topbar-actions">
+                  {isLocalListView && (
+                    <>
+                      <div className="popover-wrap">
+                        <button
+                          id="btn-topbar-filters"
+                          type="button"
+                          className={`btn ${
+                            hasExtraFilters || filterMenuOpen
+                              ? 'chip active'
+                              : ''
+                          }`}
+                          title="筛选与排序"
+                          onClick={() => setFilterMenuOpen((v) => !v)}
+                        >
+                          <SlidersHorizontal size={14} />
+                          筛选
+                          {activeFilterCount > 0 && (
+                            <span className="toolbar-filter-dot">
+                              {activeFilterCount}
+                            </span>
+                          )}
+                        </button>
 
-            <div className="topbar-actions">
-              {isLocalListView && (
-                <>
-                  <div className="popover-wrap">
-                    <button
-                      id="btn-topbar-filters"
-                      type="button"
-                      className={`btn ${
-                        hasExtraFilters || filterMenuOpen ? 'chip active' : ''
-                      }`}
-                      title="筛选与排序"
-                      onClick={() => setFilterMenuOpen((v) => !v)}
-                    >
-                      <SlidersHorizontal size={14} />
-                      筛选排序
-                      {activeFilterCount > 0 && (
-                        <span className="toolbar-filter-dot">
-                          {activeFilterCount}
-                        </span>
-                      )}
-                    </button>
+                        {filterMenuOpen && (
+                          <div className="popover-menu filter-popover">
+                            <div className="filter-popover-row">
+                              <span className="filter-popover-label">
+                                排序方式
+                              </span>
+                              <div style={{ display: 'flex', gap: '6px' }}>
+                                <select
+                                  aria-label="排序方式"
+                                  className="select-control"
+                                  style={{ flex: 1 }}
+                                  value={sortBy}
+                                  onChange={(e) =>
+                                    setSortBy(
+                                      e.target.value as WorkQuery['sortBy'],
+                                    )
+                                  }
+                                >
+                                  <option value="created_at">入库时间</option>
+                                  <option value="release_date">发售日期</option>
+                                  <option value="last_played_at">
+                                    最近播放
+                                  </option>
+                                  <option value="user_rating">个人评分</option>
+                                  <option value="dlsite_rating">
+                                    DLsite 评分
+                                  </option>
+                                  <option value="work_code">
+                                    作品号 (RJ/BJ/VJ)
+                                  </option>
+                                  <option value="title">标题名称</option>
+                                  <option value="random">随机顺序</option>
+                                </select>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  onClick={() =>
+                                    setSorts((prev) => ({
+                                      ...prev,
+                                      [sortGroup]: {
+                                        sortBy,
+                                        sortDir:
+                                          sortDir === 'desc' ? 'asc' : 'desc',
+                                      },
+                                    }))
+                                  }
+                                >
+                                  {sortDir === 'desc' ? '降序' : '升序'}
+                                </button>
+                              </div>
+                            </div>
 
-                    {filterMenuOpen && (
-                      <div className="popover-menu filter-popover">
-                        <div className="filter-popover-row">
-                          <span className="filter-popover-label">排序方式</span>
-                          <div style={{ display: 'flex', gap: '6px' }}>
-                            <select
-                              aria-label="排序方式"
-                              className="select-control"
-                              style={{ flex: 1 }}
-                              value={sortBy}
-                              onChange={(e) =>
-                                setSortBy(e.target.value as WorkQuery['sortBy'])
-                              }
-                            >
-                              <option value="created_at">入库时间</option>
-                              <option value="release_date">发售日期</option>
-                              <option value="last_played_at">最近播放</option>
-                              <option value="user_rating">个人评分</option>
-                              <option value="dlsite_rating">DLsite 评分</option>
-                              <option value="work_code">
-                                作品号 (RJ/BJ/VJ)
-                              </option>
-                              <option value="title">标题名称</option>
-                              <option value="random">随机顺序</option>
-                            </select>
-                            <button
-                              type="button"
-                              className="btn btn-sm"
-                              onClick={() =>
-                                setSortDir((d) =>
-                                  d === 'desc' ? 'asc' : 'desc',
-                                )
-                              }
-                            >
-                              {sortDir === 'desc' ? '降序' : '升序'}
-                            </button>
-                          </div>
-                        </div>
+                            <div className="filter-popover-row">
+                              <span className="filter-popover-label">
+                                快捷标签
+                              </span>
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  gap: '6px',
+                                  flexWrap: 'wrap',
+                                }}
+                              >
+                                <button
+                                  type="button"
+                                  className={`chip ${onlySubtitled ? 'active' : ''}`}
+                                  onClick={() => setOnlySubtitled((v) => !v)}
+                                >
+                                  <Captions size={12} />
+                                  含字幕
+                                </button>
+                                <button
+                                  type="button"
+                                  className={`chip ${onlyArchive ? 'active' : ''}`}
+                                  onClick={() => setOnlyArchive((v) => !v)}
+                                >
+                                  <Archive size={12} />
+                                  压缩包直读
+                                </button>
+                                <button
+                                  type="button"
+                                  className="chip"
+                                  onClick={() => {
+                                    setSortBy('random');
+                                  }}
+                                >
+                                  <Shuffle size={12} />
+                                  随机漫步
+                                </button>
+                              </div>
+                            </div>
 
-                        <div className="filter-popover-row">
-                          <span className="filter-popover-label">快捷标签</span>
-                          <div
-                            style={{
-                              display: 'flex',
-                              gap: '6px',
-                              flexWrap: 'wrap',
-                            }}
-                          >
-                            <button
-                              type="button"
-                              className={`chip ${onlySubtitled ? 'active' : ''}`}
-                              onClick={() => setOnlySubtitled((v) => !v)}
-                            >
-                              <Captions size={12} />
-                              含字幕
-                            </button>
-                            <button
-                              type="button"
-                              className={`chip ${onlyArchive ? 'active' : ''}`}
-                              onClick={() => setOnlyArchive((v) => !v)}
-                            >
-                              <Archive size={12} />
-                              压缩包直读
-                            </button>
-                            <button
-                              type="button"
-                              className="chip"
-                              onClick={() => {
-                                setSortBy('random');
-                                void refreshWorks();
+                            <div className="filter-popover-row">
+                              <span className="filter-popover-label">
+                                进度状态
+                              </span>
+                              <select
+                                aria-label="进度状态"
+                                className="select-control"
+                                value={statusFilter}
+                                onChange={(e) =>
+                                  setStatusFilter(e.target.value)
+                                }
+                              >
+                                <option value="all">全部</option>
+                                <option value="unplayed">未开始</option>
+                                <option value="in_progress">进行中</option>
+                                <option value="completed">已完成</option>
+                                <option value="on_hold">搁置中</option>
+                                <option value="wishlist">想听 / 收藏</option>
+                              </select>
+                            </div>
+
+                            <div
+                              style={{
+                                display: 'grid',
+                                gridTemplateColumns: '1fr 1fr',
+                                gap: '8px',
                               }}
                             >
-                              <Shuffle size={12} />
-                              随机漫步
-                            </button>
+                              <div className="filter-popover-row">
+                                <span className="filter-popover-label">
+                                  最低评分
+                                </span>
+                                <select
+                                  aria-label="最低评分"
+                                  className="select-control"
+                                  value={minRating}
+                                  onChange={(e) =>
+                                    setMinRating(Number(e.target.value))
+                                  }
+                                >
+                                  <option value={0}>全部</option>
+                                  <option value={5}>5 星</option>
+                                  <option value={4}>4 星+</option>
+                                  <option value={3}>3 星+</option>
+                                </select>
+                              </div>
+                              <div className="filter-popover-row">
+                                <span className="filter-popover-label">
+                                  年龄分级
+                                </span>
+                                <select
+                                  aria-label="年龄分级"
+                                  className="select-control"
+                                  value={ageFilter}
+                                  onChange={(e) => setAgeFilter(e.target.value)}
+                                >
+                                  <option value="all_ages_filter">全部</option>
+                                  <option value="all">全年龄</option>
+                                  <option value="r15">R-15</option>
+                                  <option value="r18">R-18</option>
+                                </select>
+                              </div>
+                            </div>
+
+                            <div className="filter-popover-row">
+                              <span className="filter-popover-label">
+                                作品来源
+                              </span>
+                              <select
+                                aria-label="作品来源"
+                                className="select-control"
+                                value={sourceFilter}
+                                onChange={(e) =>
+                                  setSourceFilter(e.target.value)
+                                }
+                              >
+                                <option value="all">全部（本地 + 云端）</option>
+                                <option value="local_only">仅本地作品</option>
+                                <option value="cloud_only">
+                                  仅 DLsite 云端
+                                </option>
+                                <option value="dlsite">
+                                  仅 DLsite 编号作品
+                                </option>
+                                <option value="local">
+                                  仅纯本地无编号作品
+                                </option>
+                                <option value="downloaded">
+                                  已下载的已购作品
+                                </option>
+                              </select>
+                            </div>
+
+                            {hasExtraFilters && (
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={clearFacetFilters}
+                              >
+                                清除全部筛选
+                              </button>
+                            )}
                           </div>
-                        </div>
-
-                        <div className="filter-popover-row">
-                          <span className="filter-popover-label">进度状态</span>
-                          <select
-                            aria-label="进度状态"
-                            className="select-control"
-                            value={statusFilter}
-                            onChange={(e) => setStatusFilter(e.target.value)}
-                          >
-                            <option value="all">全部</option>
-                            <option value="unplayed">未开始</option>
-                            <option value="in_progress">进行中</option>
-                            <option value="completed">已完成</option>
-                            <option value="on_hold">搁置中</option>
-                            <option value="wishlist">想听 / 收藏</option>
-                          </select>
-                        </div>
-
-                        <div
-                          style={{
-                            display: 'grid',
-                            gridTemplateColumns: '1fr 1fr',
-                            gap: '8px',
-                          }}
+                        )}
+                      </div>
+                      <label className="sort-inline">
+                        <ArrowDownWideNarrow size={16} />
+                        <select
+                          value={sortBy}
+                          aria-label="快速排序"
+                          onChange={(e) =>
+                            setSortBy(e.target.value as WorkQuery['sortBy'])
+                          }
                         >
-                          <div className="filter-popover-row">
-                            <span className="filter-popover-label">最低评分</span>
-                            <select
-                              aria-label="最低评分"
-                              className="select-control"
-                              value={minRating}
-                              onChange={(e) =>
-                                setMinRating(Number(e.target.value))
-                              }
-                            >
-                              <option value={0}>全部</option>
-                              <option value={5}>5 星 (喜爱)</option>
-                              <option value={4}>4 星+</option>
-                              <option value={3}>3 星+</option>
-                            </select>
-                          </div>
-                          <div className="filter-popover-row">
-                            <span className="filter-popover-label">年龄分级</span>
-                            <select
-                              aria-label="年龄分级"
-                              className="select-control"
-                              value={ageFilter}
-                              onChange={(e) => setAgeFilter(e.target.value)}
-                            >
-                              <option value="all_ages_filter">全部</option>
-                              <option value="all">全年龄</option>
-                              <option value="r15">R-15</option>
-                              <option value="r18">R-18</option>
-                            </select>
-                          </div>
-                        </div>
+                          <option value="created_at">入库时间</option>
+                          <option value="release_date">发售日期</option>
+                          <option value="last_played_at">最近播放</option>
+                          <option value="user_rating">个人评分</option>
+                          <option value="dlsite_rating">DLsite 评分</option>
+                          <option value="work_code">作品号</option>
+                          <option value="title">标题名称</option>
+                          <option value="random">随机顺序</option>
+                        </select>
+                      </label>
+                      <div
+                        className="segmented-control"
+                        role="group"
+                        aria-label="视图模式"
+                      >
+                        <button
+                          type="button"
+                          className={`segment-btn icon-only ${
+                            viewMode === 'grid' ? 'active' : ''
+                          }`}
+                          title="海报网格视图"
+                          aria-label="海报网格视图"
+                          aria-pressed={viewMode === 'grid'}
+                          onClick={() => setViewMode('grid')}
+                        >
+                          <LayoutGrid size={14} />
+                        </button>
+                        <button
+                          type="button"
+                          className={`segment-btn icon-only ${
+                            viewMode === 'list' ? 'active' : ''
+                          }`}
+                          title="紧凑列表视图"
+                          aria-label="紧凑列表视图"
+                          aria-pressed={viewMode === 'list'}
+                          onClick={() => setViewMode('list')}
+                        >
+                          <List size={14} />
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
+            {isLocalListView && (
+              <div className="library-filters">
+                {['all', 'local_only', 'cloud_only', 'sub', 'downloaded'].map(
+                  (id) => (
+                    <button
+                      key={id}
+                      className="quick-chip"
+                      aria-pressed={
+                        id === 'sub'
+                          ? onlySubtitled
+                          : sourceFilter === id &&
+                            !(id === 'all' && onlySubtitled)
+                      }
+                      onClick={() => {
+                        if (id === 'sub') setOnlySubtitled((v) => !v);
+                        else {
+                          setSourceFilter(id);
+                          if (id === 'all') setOnlySubtitled(false);
+                        }
+                      }}
+                    >
+                      {sources[id]}
+                    </button>
+                  ),
+                )}
+                <div style={{ flex: 1 }} />
+                {viewMode === 'grid' && (
+                  <select
+                    className="density-control"
+                    value={appearance.density}
+                    aria-label="封面密度"
+                    onChange={(e) =>
+                      changeAppearance({ density: e.target.value })
+                    }
+                  >
+                    <option value="large">大封面</option>
+                    <option value="standard">标准</option>
+                    <option value="compact">紧凑</option>
+                  </select>
+                )}
+                <button
+                  className="btn btn-ghost btn-icon"
+                  aria-label="批量选择"
+                  title="批量选择"
+                  onClick={() => setPicking(picking ? null : [])}
+                >
+                  <SquareCheck size={17} />
+                </button>
+              </div>
+            )}
+            {picking && isLocalListView && (
+              <div className="library-filters selection">
+                <button
+                  className="btn"
+                  onClick={() =>
+                    setPicking(
+                      picking.length === works.length
+                        ? []
+                        : works.map((w) => w.id),
+                    )
+                  }
+                >
+                  {picking.length === works.length ? '取消全选' : '本页全选'}
+                </button>
+                <span>已选 {selectedItems.length} 部</span>
+                <div style={{ flex: 1 }} />
+                <button
+                  className="btn"
+                  disabled={batchBusy || !selectedItems.length}
+                  onClick={() => void batch('like')}
+                >
+                  喜爱
+                </button>
+                <select
+                  className="select-control"
+                  aria-label="添加本地作品到收藏夹"
+                  disabled={
+                    batchBusy || !selectedItems.some((w) => !w.isCloudOnly)
+                  }
+                  value=""
+                  onChange={(e) => void batch(Number(e.target.value))}
+                >
+                  <option value="" disabled>
+                    收藏本地作品
+                  </option>
+                  {collections.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  className="btn"
+                  disabled={
+                    batchBusy || !selectedItems.some((w) => w.isCloudOnly)
+                  }
+                  onClick={() => void batch('download')}
+                >
+                  下载云端作品
+                </button>
+                <button className="btn" onClick={() => setPicking(null)}>
+                  完成
+                </button>
+              </div>
+            )}
+            {isLocalListView &&
+              activeFilterCount >
+                Number(onlySubtitled) +
+                  Number(
+                    ['local_only', 'cloud_only', 'downloaded'].includes(
+                      sourceFilter,
+                    ),
+                  ) && (
+                <div className="active-filters-strip">
+                  {activeCv && (
+                    <span className="chip active">
+                      声优：{activeCv}
+                      <button
+                        type="button"
+                        className="chip-dismiss"
+                        aria-label="移除声优筛选"
+                        onClick={() => setActiveCv(null)}
+                      >
+                        <X size={12} />
+                      </button>
+                    </span>
+                  )}
+                  {activeCircle && (
+                    <span className="chip active">
+                      社团：{activeCircle}
+                      <button
+                        type="button"
+                        className="chip-dismiss"
+                        aria-label="移除社团筛选"
+                        onClick={() => setActiveCircle(null)}
+                      >
+                        <X size={12} />
+                      </button>
+                    </span>
+                  )}
+                  {activeTag && (
+                    <span className="chip active">
+                      标签：{activeTag}
+                      <button
+                        type="button"
+                        className="chip-dismiss"
+                        aria-label="移除标签筛选"
+                        onClick={() => setActiveTag(null)}
+                      >
+                        <X size={12} />
+                      </button>
+                    </span>
+                  )}
+                  {onlySubtitled && (
+                    <span className="chip active">
+                      含字幕
+                      <button
+                        type="button"
+                        className="chip-dismiss"
+                        aria-label="移除含字幕筛选"
+                        onClick={() => setOnlySubtitled(false)}
+                      >
+                        <X size={12} />
+                      </button>
+                    </span>
+                  )}
+                  {onlyArchive && (
+                    <span className="chip active">
+                      压缩包直读
+                      <button
+                        type="button"
+                        className="chip-dismiss"
+                        aria-label="移除压缩包直读筛选"
+                        onClick={() => setOnlyArchive(false)}
+                      >
+                        <X size={12} />
+                      </button>
+                    </span>
+                  )}
+                  {statusFilter !== 'all' && (
+                    <span className="chip active">
+                      进度：{statusFilter}
+                      <button
+                        type="button"
+                        className="chip-dismiss"
+                        aria-label="移除进度筛选"
+                        onClick={() => setStatusFilter('all')}
+                      >
+                        <X size={12} />
+                      </button>
+                    </span>
+                  )}
+                  {minRating > 0 && (
+                    <span className="chip active">
+                      评分：{minRating}星+
+                      <button
+                        type="button"
+                        className="chip-dismiss"
+                        aria-label="移除评分筛选"
+                        onClick={() => setMinRating(0)}
+                      >
+                        <X size={12} />
+                      </button>
+                    </span>
+                  )}
+                  {ageFilter !== 'all_ages_filter' && (
+                    <span className="chip active">
+                      分级：{ageFilter}
+                      <button
+                        type="button"
+                        className="chip-dismiss"
+                        aria-label="移除分级筛选"
+                        onClick={() => setAgeFilter('all_ages_filter')}
+                      >
+                        <X size={12} />
+                      </button>
+                    </span>
+                  )}
+                  {sourceFilter !== 'all' && (
+                    <span className="chip active">
+                      来源：{sources[sourceFilter]}
+                      <button
+                        type="button"
+                        className="chip-dismiss"
+                        aria-label="移除来源筛选"
+                        onClick={() => setSourceFilter('all')}
+                      >
+                        <X size={12} />
+                      </button>
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={clearFacetFilters}
+                  >
+                    清除全部
+                  </button>
+                </div>
+              )}
 
-                        <div className="filter-popover-row">
-                          <span className="filter-popover-label">作品来源</span>
-                          <select
-                            aria-label="作品来源"
-                            className="select-control"
-                            value={sourceFilter}
-                            onChange={(e) => setSourceFilter(e.target.value)}
+            {/* Main Scrollable Canvas */}
+            <div ref={contentScrollRef} className="content-scroll">
+              {isWorksRoute && loadedWorksKey !== worksKey ? (
+                showDelayedLoading ? (
+                  <div className="empty-state">
+                    <p>正在加载媒体库...</p>
+                  </div>
+                ) : null
+              ) : (
+                <div
+                  key={targetRouteKey}
+                  className={`view-stage motion-${viewMotion}`}
+                >
+                  {selectedWork ? (
+                    <WorkDetailView
+                      key={selectedWork.id}
+                      work={selectedWork}
+                      collections={collections}
+                      playingFileId={
+                        player.work?.id === selectedWork.id
+                          ? (player.currentTrack?.id ?? null)
+                          : null
+                      }
+                      onBack={() => travel()}
+                      onRefreshWork={refreshAll}
+                      onWorkUpdated={(updated) => {
+                        if (activeDetail.current === updated.id)
+                          setSelectedWork(updated);
+                        player.updateWork(updated);
+                        void refreshWorks();
+                        void refreshMetadataShell();
+                        bumpHome();
+                      }}
+                      onWorkDeleted={() => {
+                        if (activeDetail.current === selectedWork.id)
+                          setSelectedWorkId(null);
+                        void refreshMetadataShell();
+                        bumpHome();
+                      }}
+                      onFilterByFacet={handleFilterByFacet}
+                      onPlayAudio={(w, track, q, pos) =>
+                        player.playTrack(w, track, q, pos)
+                      }
+                      onOpenImageReader={(w, images, startIndex) =>
+                        setReaderSession({
+                          mode: 'images',
+                          work: w,
+                          images,
+                          startIndex,
+                        })
+                      }
+                      onOpenPdfReader={(w, pdfEntry) =>
+                        setReaderSession({ mode: 'pdf', work: w, pdfEntry })
+                      }
+                      onOpenTextViewer={handleOpenTextViewer}
+                      onEditMetadata={() => setEditingWork(selectedWork)}
+                      onToast={pushToast}
+                    />
+                  ) : nav.type === 'tasks' ? (
+                    <TaskCenter
+                      tasks={Object.values(dlsiteDownloads)}
+                      progress={metadataProgress}
+                      onStart={handleStartMetadataFetch}
+                      onStop={handleCancelMetadataFetch}
+                      onMedia={() => openSettings('media')}
+                      onPurchases={() => setNav({ type: 'dlsitePurchases' })}
+                      onError={(msg) => pushToast(msg, 'error')}
+                      onDownloads={(tasks) =>
+                        setDlsiteDownloads(
+                          Object.fromEntries(tasks.map((t) => [t.workCode, t])),
+                        )
+                      }
+                    />
+                  ) : nav.type === 'home' ? (
+                    <HomeView
+                      stats={stats}
+                      rootsCount={roots.length}
+                      dlsiteAccount={dlsiteAccount}
+                      refreshSignal={homeRefreshSignal}
+                      onOpenWork={handleOpenWork}
+                      onOpenCloudWork={handleOpenCloudWork}
+                      onCast={(cv) => handleFilterByFacet('cv', cv)}
+                      onQuickAction={handleQuickAction}
+                      onWorkContextMenu={handleWorkContextMenu}
+                      onPurchaseContextMenu={handlePurchaseContextMenu}
+                      onNavigate={(next, extra) => {
+                        setSelectedWorkId(null);
+                        clearFacetFilters();
+                        setSearch('');
+                        if (extra?.onlySubtitled) {
+                          setOnlySubtitled(true);
+                        } else if (extra?.sortBy) {
+                          setSortBy(extra.sortBy);
+                        }
+                        setNav(next);
+                      }}
+                      onOpenLibraryManager={() => openSettings('media')}
+                    />
+                  ) : nav.type === 'search' ? (
+                    <SearchView
+                      initialQuery={dedicatedSearchQuery}
+                      chip={searchChip}
+                      setChip={setSearchChip}
+                      page={searchPage}
+                      cvs={cvs}
+                      circles={circles}
+                      tags={tags}
+                      dlsiteAccount={dlsiteAccount}
+                      onOpenWork={handleOpenWork}
+                      onQuickAction={handleQuickAction}
+                      onWorkContextMenu={handleWorkContextMenu}
+                      onFilterByFacet={handleFilterByFacet}
+                      onNavigate={(next) => {
+                        setSelectedWorkId(null);
+                        setNav(next);
+                      }}
+                      onOpenDlsitePurchasesWithSearch={(q) => {
+                        setDlsiteSearch(q);
+                        setSelectedWorkId(null);
+                        setNav({ type: 'dlsitePurchases' });
+                      }}
+                    />
+                  ) : nav.type === 'dlsitePurchases' ? (
+                    <DlsitePurchasesView
+                      search={dlsiteSearch}
+                      onQuickAction={handleQuickAction}
+                      onSelectPurchase={cancelQuickAction}
+                      account={dlsiteAccount}
+                      settings={settings}
+                      downloads={dlsiteDownloads}
+                      playingFileId={player.currentTrack?.id ?? null}
+                      playingWorkCode={player.currentTrack?.remoteWorkCode}
+                      focusWorkCode={focusCloudWorkCode}
+                      refreshSignal={homeRefreshSignal}
+                      onConsumeFocusWorkCode={clearFocusCloudWork}
+                      onLibraryChanged={refreshAll}
+                      onAccountChange={(nextAcc) => {
+                        setDlsiteAccount(nextAcc);
+                        bumpHome();
+                      }}
+                      onSettingsChange={async (next) => {
+                        const saved = await api.saveSettings(next);
+                        setSettings(saved);
+                      }}
+                      onOpenLocalWork={(workId) => {
+                        setNav({ type: 'all' });
+                        setSelectedWorkId(workId);
+                      }}
+                      onPlayAudio={(w, track, q, pos) =>
+                        player.playTrack(w, track, q, pos)
+                      }
+                      onOpenImageReader={(w, images, startIndex) =>
+                        setReaderSession({
+                          mode: 'images',
+                          work: w,
+                          images,
+                          startIndex,
+                        })
+                      }
+                      onOpenPdfReader={(w, pdfEntry) =>
+                        setReaderSession({ mode: 'pdf', work: w, pdfEntry })
+                      }
+                      onOpenTextViewer={(preview) => setTextPreview(preview)}
+                      onDownloadStarted={(task) =>
+                        setDlsiteDownloads((prev) => ({
+                          ...prev,
+                          [task.workCode]: task,
+                        }))
+                      }
+                      onToast={pushToast}
+                    />
+                  ) : nav.type === 'facet' ? (
+                    <FacetBrowserView
+                      facetType={nav.facet}
+                      search={facetSearch}
+                      items={
+                        nav.facet === 'cv'
+                          ? cvs
+                          : nav.facet === 'circle'
+                            ? circles
+                            : tags
+                      }
+                      onSelect={(value) =>
+                        handleFilterByFacet(nav.facet, value)
+                      }
+                    />
+                  ) : showDelayedLoading && works.length === 0 ? (
+                    <div className="empty-state">
+                      <p>正在加载媒体库...</p>
+                    </div>
+                  ) : worksError ? (
+                    <div className="empty-state" role="alert">
+                      <p>加载作品列表失败</p>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => void refreshWorks()}
+                      >
+                        重试
+                      </button>
+                    </div>
+                  ) : works.length === 0 ? (
+                    <div className="empty-state">
+                      <h3>
+                        {nav.type === 'favorites'
+                          ? '还没有喜爱的作品'
+                          : roots.length === 0
+                            ? '欢迎使用 MiruKiku 見聴'
+                            : '当前筛选条件下没有找到作品'}
+                      </h3>
+                      <p>
+                        {nav.type === 'favorites'
+                          ? '点击作品封面或播放栏的爱心即可加入，个人评分会单独保留。'
+                          : roots.length === 0
+                            ? '添加你的 DLsite 作品目录或本地音声 / 漫画 / 游戏文件夹即可自动索引。支持免解压直读 ZIP / CBZ / 7z 压缩包，以及按 RJ / BJ / VJ 编号获取 DLsite 资料。'
+                            : '尝试清空搜索关键词、调整多维筛选条件，或前往「设置 → 媒体管理」重新扫描。'}
+                      </p>
+                      <div
+                        style={{
+                          display: 'flex',
+                          gap: '10px',
+                          marginTop: '6px',
+                        }}
+                      >
+                        {nav.type !== 'favorites' && (
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            onClick={() => openSettings('media')}
                           >
-                            <option value="all">全部（本地 + 云端）</option>
-                            <option value="local_only">仅本地作品</option>
-                            <option value="cloud_only">仅 DLsite 云端</option>
-                            <option value="dlsite">仅 DLsite 编号作品</option>
-                            <option value="local">仅纯本地无编号作品</option>
-                          </select>
-                        </div>
-
+                            <FolderSync size={15} />
+                            添加本地目录并扫描
+                          </button>
+                        )}
                         {hasExtraFilters && (
                           <button
                             type="button"
-                            className="btn btn-sm"
+                            className="btn"
                             onClick={clearFacetFilters}
                           >
-                            清除全部筛选
+                            清除当前筛选
                           </button>
                         )}
                       </div>
-                    )}
-                  </div>
-
-                  <div
-                    className="segmented-control"
-                    role="group"
-                    aria-label="视图模式"
-                  >
-                    <button
-                      type="button"
-                      className={`segment-btn icon-only ${
-                        viewMode === 'grid' ? 'active' : ''
-                      }`}
-                      title="海报网格视图"
-                      aria-label="海报网格视图"
-                      aria-pressed={viewMode === 'grid'}
-                      onClick={() => setViewMode('grid')}
+                    </div>
+                  ) : (
+                    <div
+                      className={
+                        viewMode === 'grid' ? 'work-grid' : 'work-list'
+                      }
                     >
-                      <LayoutGrid size={14} />
-                    </button>
-                    <button
-                      type="button"
-                      className={`segment-btn icon-only ${
-                        viewMode === 'list' ? 'active' : ''
-                      }`}
-                      title="紧凑列表视图"
-                      aria-label="紧凑列表视图"
-                      aria-pressed={viewMode === 'list'}
-                      onClick={() => setViewMode('list')}
-                    >
-                      <List size={14} />
-                    </button>
-                  </div>
-                </>
+                      {works.map((work) => (
+                        <WorkCard
+                          key={work.id}
+                          work={work}
+                          viewMode={viewMode}
+                          selected={picking?.includes(work.id)}
+                          onOpen={
+                            picking
+                              ? (w) =>
+                                  setPicking(
+                                    picking.includes(w.id)
+                                      ? picking.filter((id) => id !== w.id)
+                                      : [...picking, w.id],
+                                  )
+                              : handleOpenWork
+                          }
+                          onQuickAction={handleQuickAction}
+                          onContextMenu={handleWorkContextMenu}
+                        />
+                      ))}
+                    </div>
+                  )}
+                  {isWorksRoute && !worksError && (
+                    <Pagination page={page} total={totalWorks} />
+                  )}
+                </div>
               )}
             </div>
-          </header>
-        )}
+          </main>
 
-        {/* Active filter chips (only rendered when filters are active on local list views) */}
-        {isLocalListView && hasExtraFilters && (
-          <div className="active-filters-strip">
-            {activeCv && (
-              <span className="chip active">
-                声优：{activeCv}
-                <button
-                  type="button"
-                  className="chip-dismiss"
-                  aria-label="移除声优筛选"
-                  onClick={() => setActiveCv(null)}
-                >
-                  <X size={12} />
-                </button>
-              </span>
-            )}
-            {activeCircle && (
-              <span className="chip active">
-                社团：{activeCircle}
-                <button
-                  type="button"
-                  className="chip-dismiss"
-                  aria-label="移除社团筛选"
-                  onClick={() => setActiveCircle(null)}
-                >
-                  <X size={12} />
-                </button>
-              </span>
-            )}
-            {activeTag && (
-              <span className="chip active">
-                标签：{activeTag}
-                <button
-                  type="button"
-                  className="chip-dismiss"
-                  aria-label="移除标签筛选"
-                  onClick={() => setActiveTag(null)}
-                >
-                  <X size={12} />
-                </button>
-              </span>
-            )}
-            {onlySubtitled && (
-              <span className="chip active">
-                含字幕
-                <button
-                  type="button"
-                  className="chip-dismiss"
-                  aria-label="移除含字幕筛选"
-                  onClick={() => setOnlySubtitled(false)}
-                >
-                  <X size={12} />
-                </button>
-              </span>
-            )}
-            {onlyArchive && (
-              <span className="chip active">
-                压缩包直读
-                <button
-                  type="button"
-                  className="chip-dismiss"
-                  aria-label="移除压缩包直读筛选"
-                  onClick={() => setOnlyArchive(false)}
-                >
-                  <X size={12} />
-                </button>
-              </span>
-            )}
-            {statusFilter !== 'all' && (
-              <span className="chip active">
-                进度：{statusFilter}
-                <button
-                  type="button"
-                  className="chip-dismiss"
-                  aria-label="移除进度筛选"
-                  onClick={() => setStatusFilter('all')}
-                >
-                  <X size={12} />
-                </button>
-              </span>
-            )}
-            {minRating > 0 && (
-              <span className="chip active">
-                评分：{minRating}星+
-                <button
-                  type="button"
-                  className="chip-dismiss"
-                  aria-label="移除评分筛选"
-                  onClick={() => setMinRating(0)}
-                >
-                  <X size={12} />
-                </button>
-              </span>
-            )}
-            {ageFilter !== 'all_ages_filter' && (
-              <span className="chip active">
-                分级：{ageFilter}
-                <button
-                  type="button"
-                  className="chip-dismiss"
-                  aria-label="移除分级筛选"
-                  onClick={() => setAgeFilter('all_ages_filter')}
-                >
-                  <X size={12} />
-                </button>
-              </span>
-            )}
-            {sourceFilter !== 'all' && (
-              <span className="chip active">
-                来源：{sourceFilter === 'dlsite' ? 'DLsite' : '本地'}
-                <button
-                  type="button"
-                  className="chip-dismiss"
-                  aria-label="移除来源筛选"
-                  onClick={() => setSourceFilter('all')}
-                >
-                  <X size={12} />
-                </button>
-              </span>
-            )}
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={clearFacetFilters}
-            >
-              清除全部
-            </button>
-          </div>
-        )}
-
-        {/* Main Scrollable Canvas */}
-        <div ref={contentScrollRef} className="content-scroll">
-          {isWorksRoute && loadedWorksKey !== currentNavKey ? (
-            showDelayedLoading ? (
-              <div className="empty-state">
-                <p>正在加载媒体库...</p>
-              </div>
-            ) : null
+          {/* Full-Screen Now Playing + Progressive Depth-of-Field Lyrics */}
+          <LyricsDrawer
+            onOpen={handleOpenWork}
+            onCast={(cv) => handleFilterByFacet('cv', cv)}
+            onToast={pushToast}
+          />
+          {appearance.dock === 'fixed' ? (
+            <PlaybackDock
+              onIdlePlay={() => void handleResumeLastAudio()}
+              onOpen={handleOpenWork}
+            />
           ) : (
-            <div
-              key={targetRouteKey}
-              className={`view-stage motion-${viewMotion}`}
-            >
-              {selectedWork ? (
-            <WorkDetailView
-              key={selectedWork.id}
-              work={selectedWork}
-              collections={collections}
-              playingFileId={player.currentTrack?.id ?? null}
-              onBack={() => {
-                setSelectedWorkId(null);
-                setSelectedWork(null);
+            <AudioPlayerBar onIdlePlay={() => void handleResumeLastAudio()} />
+          )}
+
+          {/* Modals */}
+          {settingsOpen && (
+            <SettingsModal
+              settings={settings}
+              roots={roots}
+              dlsiteAccount={dlsiteAccount}
+              metadataProgress={metadataProgress}
+              initialTab={settingsInitialTab}
+              onSave={async (next) => {
+                const saved = await api.saveSettings(next);
+                setSettings({
+                  ...saved,
+                  glassMode: saved.glassMode || 'standard',
+                  accentColor: saved.accentColor || DEFAULT_ACCENT_COLOR,
+                });
+                pushToast('偏好设置已保存', 'success');
               }}
-              onRefreshWork={refreshAll}
-              onWorkUpdated={(updated) => {
-                setSelectedWork(updated);
+              onClearCache={async () => {
+                const freed = await api.clearVfsCache();
+                return freed;
+              }}
+              onRefreshAll={refreshAll}
+              onToast={pushToast}
+              onNavigateToDlsite={() => {
+                setSettingsOpen(false);
+                setSelectedWorkId(null);
+                setNav({ type: 'dlsitePurchases' });
+              }}
+              onStartMetadataFetch={handleStartMetadataFetch}
+              onCancelMetadataFetch={handleCancelMetadataFetch}
+              onClose={() => setSettingsOpen(false)}
+            />
+          )}
+
+          {renamingTarget && (
+            <div
+              ref={renameDialog}
+              tabIndex={-1}
+              role="dialog"
+              aria-modal="true"
+              aria-label="编辑标题"
+              className="modal-backdrop"
+              onClick={() => {
+                if (!renameSaving) setRenamingTarget(null);
+              }}
+            >
+              <div
+                className="modal-card"
+                style={{ width: 'min(460px, 92vw)' }}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="modal-header">
+                  <h2>编辑标题</h2>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-icon sm"
+                    disabled={renameSaving}
+                    onClick={() => setRenamingTarget(null)}
+                  >
+                    <X size={16} />
+                  </button>
+                </div>
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleSubmitRename(false);
+                  }}
+                >
+                  <div className="modal-body" style={{ gap: '10px' }}>
+                    <input
+                      type="text"
+                      className="text-input"
+                      value={renameDraft}
+                      disabled={renameSaving}
+                      aria-label="作品标题"
+                      onChange={(e) => setRenameDraft(e.target.value)}
+                    />
+                    {(renamingTarget.titleLocked ||
+                      (renamingTarget.originalTitle &&
+                        renamingTarget.originalTitle !==
+                          renamingTarget.title)) && (
+                      <div
+                        style={{
+                          fontSize: '12px',
+                          color: 'var(--text-tertiary)',
+                          lineHeight: 1.45,
+                        }}
+                      >
+                        {renamingTarget.originalTitle &&
+                        renamingTarget.originalTitle !== renamingTarget.title
+                          ? `原标题：${renamingTarget.originalTitle}`
+                          : '已自定义标题并锁定（后续自动获取不会覆盖）'}
+                      </div>
+                    )}
+                  </div>
+                  <div
+                    className="modal-footer"
+                    style={{ justifyContent: 'space-between' }}
+                  >
+                    <div>
+                      {renamingTarget.titleLocked && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          disabled={renameSaving}
+                          onClick={() => void handleSubmitRename(true)}
+                        >
+                          <RotateCcw size={13} />
+                          恢复原标题
+                        </button>
+                      )}
+                    </div>
+                    <div style={{ display: 'flex', gap: '8px' }}>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={renameSaving}
+                        onClick={() => setRenamingTarget(null)}
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="submit"
+                        className="btn btn-primary"
+                        disabled={renameSaving || !renameDraft.trim()}
+                      >
+                        {renameSaving ? '保存中...' : '保存'}
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              </div>
+            </div>
+          )}
+
+          {editingWork && (
+            <MetadataEditorModal
+              work={editingWork}
+              onSaved={(updated) => {
+                if (activeDetail.current === updated.id)
+                  setSelectedWork(updated);
                 player.updateWork(updated);
                 void refreshWorks();
                 void refreshMetadataShell();
                 bumpHome();
               }}
-              onWorkDeleted={() => {
-                setSelectedWorkId(null);
-                setSelectedWork(null);
-                void refreshAll();
-              }}
-              onFilterByFacet={handleFilterByFacet}
-              onPlayAudio={(w, track, q, pos) =>
-                player.playTrack(w, track, q, pos)
-              }
-              onOpenImageReader={(w, images, startIndex) =>
-                setReaderSession({
-                  mode: 'images',
-                  work: w,
-                  images,
-                  startIndex,
-                })
-              }
-              onOpenPdfReader={(w, pdfEntry) =>
-                setReaderSession({ mode: 'pdf', work: w, pdfEntry })
-              }
-              onOpenTextViewer={handleOpenTextViewer}
-              onEditMetadata={() => setEditingWork(selectedWork)}
               onToast={pushToast}
+              onClose={() => setEditingWork(null)}
             />
-          ) : nav.type === 'home' ? (
-            <HomeView
-              stats={stats}
-              rootsCount={roots.length}
-              dlsiteAccount={dlsiteAccount}
-              refreshSignal={homeRefreshSignal}
-              onOpenWork={handleOpenWork}
-              onOpenCloudWork={handleOpenCloudWork}
-              onQuickAction={handleQuickAction}
-              onWorkContextMenu={handleWorkContextMenu}
-              onPurchaseContextMenu={handlePurchaseContextMenu}
-              onNavigate={(next, extra) => {
-                setSelectedWorkId(null);
-                setSelectedWork(null);
-                if (extra?.onlySubtitled) {
-                  clearFacetFilters();
-                  setOnlySubtitled(true);
-                } else if (extra?.sortBy) {
-                  setSortBy(extra.sortBy);
-                }
-                setNav(next);
-              }}
-              onOpenLibraryManager={() => openSettings('media')}
-            />
-          ) : nav.type === 'search' ? (
-            <SearchView
-              initialQuery={dedicatedSearchQuery}
-              onQueryChange={setDedicatedSearchQuery}
-              cvs={cvs}
-              circles={circles}
-              tags={tags}
-              dlsiteAccount={dlsiteAccount}
-              onOpenWork={handleOpenWork}
-              onQuickAction={handleQuickAction}
-              onWorkContextMenu={handleWorkContextMenu}
-              onFilterByFacet={handleFilterByFacet}
-              onNavigate={(next) => {
-                setSelectedWorkId(null);
-                setSelectedWork(null);
-                setNav(next);
-              }}
-              onOpenDlsitePurchasesWithSearch={(q) => {
-                setDlsiteSearch(q);
-                setSelectedWorkId(null);
-                setSelectedWork(null);
-                setNav({ type: 'dlsitePurchases' });
-              }}
-            />
-          ) : nav.type === 'dlsitePurchases' ? (
-            <DlsitePurchasesView
-              search={dlsiteSearch}
-              account={dlsiteAccount}
-              settings={settings}
-              downloads={dlsiteDownloads}
-              playingFileId={player.currentTrack?.id ?? null}
-              focusWorkCode={focusCloudWorkCode}
-              refreshSignal={homeRefreshSignal}
-              onConsumeFocusWorkCode={() => setFocusCloudWorkCode(null)}
-              onLibraryChanged={refreshAll}
-              onAccountChange={(nextAcc) => {
-                setDlsiteAccount(nextAcc);
-                bumpHome();
-              }}
-              onSettingsChange={async (next) => {
-                const saved = await api.saveSettings(next);
-                setSettings(saved);
-              }}
-              onOpenLocalWork={(workId) => {
-                setNav({ type: 'all' });
-                setSelectedWorkId(workId);
-              }}
-              onPlayAudio={(w, track, q, pos) =>
-                player.playTrack(w, track, q, pos)
-              }
-              onOpenImageReader={(w, images, startIndex) =>
-                setReaderSession({
-                  mode: 'images',
-                  work: w,
-                  images,
-                  startIndex,
-                })
-              }
-              onOpenPdfReader={(w, pdfEntry) =>
-                setReaderSession({ mode: 'pdf', work: w, pdfEntry })
-              }
-              onOpenTextViewer={(preview) => setTextPreview(preview)}
-              onDownloadStarted={(task) =>
-                setDlsiteDownloads((prev) => ({ ...prev, [task.workCode]: task }))
-              }
-              onToast={pushToast}
-            />
-          ) : nav.type === 'facet' ? (
-            <FacetBrowserView
-              facetType={nav.facet}
-              search={facetSearch}
-              items={
-                nav.facet === 'cv'
-                  ? cvs
-                  : nav.facet === 'circle'
-                    ? circles
-                    : tags
-              }
-              onSelect={(value) => handleFilterByFacet(nav.facet, value)}
-            />
-          ) : showDelayedLoading && works.length === 0 ? (
-            <div className="empty-state">
-              <p>正在加载媒体库...</p>
-            </div>
-          ) : works.length === 0 ? (
-            <div className="empty-state">
-              <h3>
-                {nav.type === 'favorites'
-                  ? '还没有收藏喜爱作品'
-                  : roots.length === 0
-                    ? '欢迎使用 MiruKiku 見聴'
-                    : '当前筛选条件下没有找到作品'}
-              </h3>
-              <p>
-                {nav.type === 'favorites'
-                  ? '在作品详情页评为 5 星，或在全屏沉浸播放页点击「★」即可置顶到这里。'
-                  : roots.length === 0
-                    ? '添加你的 DLsite 作品目录或本地音声 / 漫画 / 游戏文件夹即可自动索引。支持免解压直读 ZIP / CBZ / 7z 压缩包，以及按 RJ / BJ / VJ 编号获取 DLsite 资料。'
-                    : '尝试清空搜索关键词、调整多维筛选条件，或前往「设置 → 媒体管理」重新扫描。'}
-              </p>
-              <div style={{ display: 'flex', gap: '10px', marginTop: '6px' }}>
-                {nav.type !== 'favorites' && (
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={() => openSettings('media')}
-                  >
-                    <FolderSync size={15} />
-                    添加本地目录并扫描
-                  </button>
-                )}
-                {hasExtraFilters && (
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={clearFacetFilters}
-                  >
-                    清除当前筛选
-                  </button>
-                )}
-              </div>
-            </div>
-          ) : viewMode === 'grid' ? (
-            <div className="work-grid">
-              {works.map((work) => (
-                <WorkCard
-                  key={`${work.isCloudOnly ? 'cloud' : 'local'}-${work.id}`}
-                  work={work}
-                  viewMode="grid"
-                  onOpen={handleOpenWork}
-                  onQuickAction={handleQuickAction}
-                  onContextMenu={handleWorkContextMenu}
-                />
-              ))}
-            </div>
-          ) : (
-            <div className="work-list">
-              {works.map((work) => (
-                <WorkCard
-                  key={`${work.isCloudOnly ? 'cloud' : 'local'}-${work.id}`}
-                  work={work}
-                  viewMode="list"
-                  onOpen={handleOpenWork}
-                  onQuickAction={handleQuickAction}
-                  onContextMenu={handleWorkContextMenu}
-                />
-              ))}
-            </div>
           )}
-            </div>
-          )}
-        </div>
-      </main>
 
-      {/* Full-Screen Now Playing + Progressive Depth-of-Field Lyrics */}
-      <LyricsDrawer
-        onWorkUpdated={(updated) => {
-          if (selectedWork?.id === updated.id) {
-            setSelectedWork(updated);
-          }
-          void refreshWorks();
-          void refreshMetadataShell();
-          bumpHome();
-        }}
-        onToast={pushToast}
-      />
-
-      {/* Always-Present Floating Frosted Liquid Glass Capsule Mini-Player (hidden while Now Playing is open) */}
-      <AudioPlayerBar onIdlePlay={() => void handleResumeLastAudio()} />
-
-      {/* Modals */}
-      {settingsOpen && (
-        <SettingsModal
-          settings={settings}
-          roots={roots}
-          dlsiteAccount={dlsiteAccount}
-          metadataProgress={metadataProgress}
-          initialTab={settingsInitialTab}
-          onSave={async (next) => {
-            const saved = await api.saveSettings(next);
-            setSettings({
-              ...saved,
-              glassMode: saved.glassMode || 'standard',
-              accentColor: saved.accentColor || DEFAULT_ACCENT_COLOR,
-            });
-            pushToast('偏好设置已保存', 'success');
-          }}
-          onClearCache={async () => {
-            const freed = await api.clearVfsCache();
-            return freed;
-          }}
-          onRefreshAll={refreshAll}
-          onToast={pushToast}
-          onNavigateToDlsite={() => {
-            setSettingsOpen(false);
-            setSelectedWorkId(null);
-            setSelectedWork(null);
-            setNav({ type: 'dlsitePurchases' });
-          }}
-          onStartMetadataFetch={handleStartMetadataFetch}
-          onCancelMetadataFetch={handleCancelMetadataFetch}
-          onClose={() => setSettingsOpen(false)}
-        />
-      )}
-
-      {renamingTarget && (
-        <div
-          className="modal-backdrop"
-          onClick={() => {
-            if (!renameSaving) setRenamingTarget(null);
-          }}
-        >
-          <div
-            className="modal-card"
-            style={{ width: 'min(460px, 92vw)' }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="modal-header">
-              <h2>编辑标题</h2>
-              <button
-                type="button"
-                className="btn btn-ghost btn-icon sm"
-                disabled={renameSaving}
-                onClick={() => setRenamingTarget(null)}
-              >
-                <X size={16} />
-              </button>
-            </div>
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                void handleSubmitRename(false);
+          {readerSession && (
+            <ComicReaderModal
+              session={readerSession}
+              onClose={() => {
+                setReaderSession(null);
+                void refreshSelectedWork();
               }}
-            >
-              <div className="modal-body" style={{ gap: '10px' }}>
-                <input
-                  type="text"
-                  className="text-input"
-                  value={renameDraft}
-                  disabled={renameSaving}
-                  autoFocus
-                  aria-label="作品标题"
-                  onChange={(e) => setRenameDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Escape') {
-                      e.preventDefault();
-                      if (!renameSaving) setRenamingTarget(null);
-                    }
-                  }}
-                />
-                {(renamingTarget.titleLocked ||
-                  (renamingTarget.originalTitle &&
-                    renamingTarget.originalTitle !== renamingTarget.title)) && (
-                  <div
-                    style={{
-                      fontSize: '12px',
-                      color: 'var(--text-tertiary)',
-                      lineHeight: 1.45,
-                    }}
-                  >
-                    {renamingTarget.originalTitle &&
-                    renamingTarget.originalTitle !== renamingTarget.title
-                      ? `原标题：${renamingTarget.originalTitle}`
-                      : '已自定义标题并锁定（后续自动获取不会覆盖）'}
-                  </div>
-                )}
+            />
+          )}
+
+          {textPreview && (
+            <TextViewerModal
+              preview={textPreview}
+              onClose={() => setTextPreview(null)}
+            />
+          )}
+
+          {/* Toast Stack */}
+          <div className="toast-stack" aria-live="polite">
+            {toasts.map((t) => (
+              <div key={t.id} className={`toast-item ${t.kind}`}>
+                {t.text}
               </div>
-              <div
-                className="modal-footer"
-                style={{ justifyContent: 'space-between' }}
-              >
-                <div>
-                  {renamingTarget.titleLocked && (
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      disabled={renameSaving}
-                      onClick={() => void handleSubmitRename(true)}
-                    >
-                      <RotateCcw size={13} />
-                      恢复原标题
-                    </button>
-                  )}
-                </div>
-                <div style={{ display: 'flex', gap: '8px' }}>
-                  <button
-                    type="button"
-                    className="btn"
-                    disabled={renameSaving}
-                    onClick={() => setRenamingTarget(null)}
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="submit"
-                    className="btn btn-primary"
-                    disabled={renameSaving || !renameDraft.trim()}
-                  >
-                    {renameSaving ? '保存中...' : '保存'}
-                  </button>
-                </div>
-              </div>
-            </form>
+            ))}
           </div>
         </div>
-      )}
-
-      {editingWork && (
-        <MetadataEditorModal
-          work={editingWork}
-          onSaved={(updated) => {
-            setSelectedWork(updated);
-            player.updateWork(updated);
-            void refreshWorks();
-            void refreshMetadataShell();
-            bumpHome();
-          }}
-          onToast={pushToast}
-          onClose={() => setEditingWork(null)}
-        />
-      )}
-
-      {readerSession && (
-        <ComicReaderModal
-          session={readerSession}
-          onClose={() => {
-            setReaderSession(null);
-            void refreshSelectedWork();
-          }}
-        />
-      )}
-
-      {textPreview && (
-        <TextViewerModal
-          preview={textPreview}
-          onClose={() => setTextPreview(null)}
-        />
-      )}
-
-      {/* Toast Stack */}
-      <div className="toast-stack" aria-live="polite">
-        {toasts.map((t) => (
-          <div key={t.id} className={`toast-item ${t.kind}`}>
-            {t.text}
-          </div>
-        ))}
-      </div>
-    </div>
+      </Favorites.Provider>
+    </AppearanceContext.Provider>
   );
 }
 
@@ -2457,6 +3011,7 @@ export default function App() {
   return (
     <ContextMenuProvider>
       <AudioPlayerProvider>
+        <TaskbarSync />
         <MiruKikuWorkspace />
       </AudioPlayerProvider>
     </ContextMenuProvider>

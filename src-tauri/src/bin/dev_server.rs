@@ -80,6 +80,22 @@ async fn dispatch_cmd(
                 Err(e) => err_json(e),
             }
         }
+        "favorite_keys" => match svc.db.favorite_keys() {
+            Ok(v) => ok_json(v),
+            Err(e) => err_json(e),
+        },
+        "set_favorites" => {
+            let (Ok(keys), Some(favorite)) = (
+                serde_json::from_value::<Vec<String>>(payload["keys"].clone()),
+                payload["favorite"].as_bool(),
+            ) else {
+                return err_json("Invalid favorite request");
+            };
+            match svc.db.set_favorites(&keys, favorite) {
+                Ok(()) => ok_json(()),
+                Err(e) => err_json(e),
+            }
+        }
         "get_work_detail" => {
             let work_id = payload["workId"].as_i64().unwrap_or(0);
             match svc.get_work_detail(work_id) {

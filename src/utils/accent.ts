@@ -138,7 +138,7 @@ function computeAccessibleTextAccent(
   resolvedTheme: 'light' | 'dark',
 ): string {
   const surfaces =
-    resolvedTheme === 'light' ? ['#ffffff', '#f2f2f7'] : ['#000000', '#18181b'];
+    resolvedTheme === 'light' ? ['#ffffff', '#fafafc', '#f0f0f4', '#dbe9fc'] : ['#101013', '#1c1c21', '#203450'];
   const minRatio = 4.5;
 
   const passesAll = (hex: string) =>

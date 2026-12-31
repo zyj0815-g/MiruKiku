@@ -1,3 +1,4 @@
+import { useDialogFocus } from '../hooks/useDialogFocus';
 import {
   ChevronLeft,
   ChevronRight,
@@ -10,13 +11,11 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import * as pdfjsLib from 'pdfjs-dist';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type * as pdfjsLib from 'pdfjs-dist';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api } from '../api/bridge';
 import type { MediaEntry, WorkDetail } from '../types';
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 export type ReaderSession =
   | {
@@ -63,6 +62,7 @@ export function ComicReaderModal({ session, onClose }: ComicReaderModalProps) {
     session.mode === 'pdf',
   );
   const [pdfError, setPdfError] = useState<string | null>(null);
+  const dialog = useDialogFocus({ onEscape: onClose });
   const pdfCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const totalPages =
@@ -76,13 +76,15 @@ export function ComicReaderModal({ session, onClose }: ComicReaderModalProps) {
     setPdfLoading(true);
     setPdfError(null);
 
-    const loadingTask = pdfjsLib.getDocument({
-      url: session.pdfEntry.mediaUrl,
-      withCredentials: false,
-    });
-
-    loadingTask.promise
+    const url = session.pdfEntry.mediaUrl;
+    let loadingTask: ReturnType<typeof pdfjsLib.getDocument> | undefined;
+    void import('../utils/pdf').then(pdf => {
+      if (cancelled) return;
+      loadingTask = pdf.getDocument({ url, withCredentials: false });
+      return loadingTask.promise;
+    })
       .then((doc) => {
+        if (!doc) return;
         if (cancelled) {
           void doc.cleanup();
           return;
@@ -101,7 +103,7 @@ export function ComicReaderModal({ session, onClose }: ComicReaderModalProps) {
 
     return () => {
       cancelled = true;
-      void loadingTask.destroy();
+      void loadingTask?.destroy();
     };
   }, [session]);
 
@@ -147,86 +149,115 @@ export function ComicReaderModal({ session, onClose }: ComicReaderModalProps) {
     };
   }, [session.mode, pdfDoc, pdfPage, fitMode, zoom]);
 
-  // Persist reading page progress to SQLite (local library entries only)
+  // Count a successful open once, independently of which page was resumed.
+  const savedPage = useRef<{ fileId: number; page: number } | null>(null);
   useEffect(() => {
-    if (session.work.id <= 0) return;
-    if (session.mode === 'pdf') {
-      if (pdfPageCount > 0 && session.pdfEntry.id > 0) {
-        void api
-          .saveMediaProgress(
-            session.work.id,
-            session.pdfEntry.id,
-            pdfPage,
-            pdfPage === 1,
-          )
-          .catch(() => {});
-      }
-    } else if (session.images[pageIdx] && session.images[pageIdx].id > 0) {
-      void api
-        .saveMediaProgress(
-          session.work.id,
-          session.images[pageIdx].id,
-          pageIdx + 1,
-          pageIdx === session.startIndex,
-        )
-        .catch(() => {});
-    }
-  }, [session, pageIdx, pdfPage, pdfPageCount]);
+    if (session.work.id <= 0 || !totalPages) return;
+    const file = session.mode === 'pdf' ? session.pdfEntry : session.images[pageIdx];
+    if (!file || file.id <= 0) return;
+    const previous = savedPage.current;
+    if (previous?.fileId === file.id && previous.page === currentOneBased) return;
+    const mark = { fileId: file.id, page: currentOneBased };
+    savedPage.current = mark;
+    void api.saveMediaProgress(session.work.id, file.id, currentOneBased, !previous)
+      .catch(() => {
+        if (savedPage.current === mark) savedPage.current = previous;
+      });
+  }, [session, pageIdx, currentOneBased, totalPages]);
 
-  // Compute visible images for single / double spread
-  const visibleImageIndices = useMemo(() => {
-    if (session.mode !== 'images') return [];
-    const n = session.images.length;
-    if (n === 0) return [];
-    if (layout === 'single' || layout === 'strip') {
-      return [pageIdx];
-    }
-    // Double page spread with optional cover offset (page 0 alone, then 1+2, 3+4...)
-    if (coverOffset && pageIdx === 0) {
-      return [0];
-    }
-    const base =
-      coverOffset && pageIdx % 2 === 0 ? Math.max(1, pageIdx - 1) : pageIdx;
-    return base + 1 < n ? [base, base + 1] : [base];
-  }, [session, pageIdx, layout, coverOffset]);
+  // All navigation (including arbitrary slider positions) uses the same spread boundaries.
+  const double = layout === 'double-rtl' || layout === 'double-ltr';
+  const firstPair = coverOffset ? 1 : 0;
+  const paired = double && pageIdx >= firstPair;
+  const base = paired ? pageIdx - ((pageIdx - firstPair) % 2) : pageIdx;
+  const visibleImageIndices = paired && base + 1 < totalPages ? [base, base + 1] : [base];
+  const next = base + (paired ? 2 : 1);
+  const previous = Math.max(0, base - (double ? 2 : 1));
+  const atStart = session.mode === 'pdf' ? pdfPage <= 1 : base === 0;
+  const atEnd = session.mode === 'pdf' ? pdfPage >= totalPages : next >= totalPages;
 
-  const stepSize =
-    session.mode === 'images' &&
-    (layout === 'double-rtl' || layout === 'double-ltr') &&
-    !(coverOffset && pageIdx === 0)
-      ? 2
-      : 1;
+  const stageRef = useRef<HTMLDivElement>(null);
+  const stripTarget = useRef<number | null>(null);
+  const alignStrip = useCallback((index: number) => {
+    const stage = stageRef.current;
+    const img = stage?.children[index] as HTMLElement | undefined;
+    if (stage && img) stage.scrollTop = img.offsetTop - (stage.children[0] as HTMLElement).offsetTop;
+  }, []);
+  const goToImage = useCallback((index: number) => {
+    setPageIdx(index);
+    if (layout === 'strip') {
+      stripTarget.current = index;
+      alignStrip(index);
+    }
+  }, [layout, alignStrip]);
+
+  // Keep the requested image anchored while earlier lazy images acquire dimensions.
+  useLayoutEffect(() => {
+    if (layout !== 'strip') {
+      stripTarget.current = null;
+      return;
+    }
+    const stage = stageRef.current;
+    if (!stage) return;
+    const release = () => { stripTarget.current = null; };
+    stage.addEventListener('wheel', release, { passive: true });
+    stage.addEventListener('touchstart', release, { passive: true });
+    stage.addEventListener('pointerdown', release);
+    return () => {
+      stage.removeEventListener('wheel', release);
+      stage.removeEventListener('touchstart', release);
+      stage.removeEventListener('pointerdown', release);
+    };
+  }, [layout]);
+  useLayoutEffect(() => {
+    if (layout === 'strip' && stripTarget.current !== null) alignStrip(stripTarget.current);
+  }, [layout, alignStrip, zoom, fitMode]);
+
+  const onStripScroll = () => {
+    const stage = stageRef.current;
+    if (!stage || layout !== 'strip' || !stage.children.length) return;
+    const target = stripTarget.current;
+    if (target !== null) {
+      const img = stage.children[target] as HTMLElement;
+      const expected = Math.min(
+        stage.scrollHeight - stage.clientHeight,
+        img.offsetTop - (stage.children[0] as HTMLElement).offsetTop,
+      );
+      if (Math.abs(stage.scrollTop - expected) < 2) return;
+      stripTarget.current = null;
+    }
+    // Find the page crossing the upper quarter of the viewport in O(log n).
+    const y = stage.scrollTop + stage.clientHeight / 4;
+    let lo = 0;
+    let hi = stage.children.length;
+    while (lo + 1 < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if ((stage.children[mid] as HTMLElement).offsetTop <= y) lo = mid;
+      else hi = mid;
+    }
+    const bottom = stage.scrollTop > 0 && stage.scrollTop + stage.clientHeight >= stage.scrollHeight - 1;
+    setPageIdx(bottom ? stage.children.length - 1 : lo);
+  };
 
   const goNext = useCallback(() => {
-    if (session.mode === 'pdf') {
-      setPdfPage((p) => Math.min(pdfPageCount, p + 1));
-    } else {
-      setPageIdx((i) => {
-        if (
-          (layout === 'double-rtl' || layout === 'double-ltr') &&
-          coverOffset &&
-          i === 0
-        ) {
-          return Math.min(session.images.length - 1, 1);
-        }
-        return Math.min(session.images.length - 1, i + stepSize);
-      });
-    }
-  }, [session, pdfPageCount, layout, coverOffset, stepSize]);
+    if (atEnd) return;
+    if (session.mode === 'pdf') setPdfPage((p) => Math.min(totalPages, p + 1));
+    else goToImage(next);
+  }, [atEnd, session.mode, totalPages, goToImage, next]);
 
   const goPrev = useCallback(() => {
-    if (session.mode === 'pdf') {
-      setPdfPage((p) => Math.max(1, p - 1));
-    } else {
-      setPageIdx((i) => Math.max(0, i - stepSize));
-    }
-  }, [session, stepSize]);
+    if (atStart) return;
+    if (session.mode === 'pdf') setPdfPage((p) => Math.max(1, p - 1));
+    else goToImage(previous);
+  }, [atStart, session.mode, goToImage, previous]);
 
   // Keyboard navigation
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        onClose();
+      if (e.defaultPrevented) return;
+      if (e.target instanceof HTMLElement && e.target.closest('input, button, select') &&
+          (e.key === ' ' || e.target.matches('input, select'))) {
+        return;
       } else if (e.key === 'ArrowRight' || e.key === ' ') {
         e.preventDefault();
         if (layout === 'double-rtl') goPrev();
@@ -245,7 +276,7 @@ export function ComicReaderModal({ session, onClose }: ComicReaderModalProps) {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose, goNext, goPrev, layout]);
+  }, [goNext, goPrev, layout]);
 
   const imgStyle: React.CSSProperties =
     fitMode === 'height'
@@ -273,7 +304,7 @@ export function ComicReaderModal({ session, onClose }: ComicReaderModalProps) {
           };
 
   return (
-    <div className="reader-overlay" role="dialog" aria-label="漫画与PDF阅读器">
+    <div ref={dialog} tabIndex={-1} aria-modal="true" className="reader-overlay" role="dialog" aria-label="漫画与PDF阅读器">
       {/* Top Toolbar */}
       <div className="reader-toolbar" data-tauri-drag-region>
         <div
@@ -333,7 +364,10 @@ export function ComicReaderModal({ session, onClose }: ComicReaderModalProps) {
                 type="button"
                 className={`dock-pill-btn ${layout === 'strip' ? 'active' : ''}`}
                 title="条漫纵向滚动"
-                onClick={() => setLayout('strip')}
+                onClick={() => {
+                  stripTarget.current = pageIdx;
+                  setLayout('strip');
+                }}
               >
                 <Rows3 size={12} />
                 长图条漫
@@ -415,6 +449,8 @@ export function ComicReaderModal({ session, onClose }: ComicReaderModalProps) {
 
       {/* Main Reader Stage */}
       <div
+        ref={stageRef}
+        onScroll={onStripScroll}
         className={`reader-stage ${
           session.mode === 'images' && layout === 'strip' ? 'strip' : ''
         }`}
@@ -448,6 +484,9 @@ export function ComicReaderModal({ session, onClose }: ComicReaderModalProps) {
               className="reader-page-img"
               style={imgStyle}
               loading="lazy"
+              onLoad={() => {
+                if (stripTarget.current !== null) alignStrip(stripTarget.current);
+              }}
             />
           ))
         ) : (
@@ -478,7 +517,7 @@ export function ComicReaderModal({ session, onClose }: ComicReaderModalProps) {
               key={img.id}
               type="button"
               className={`reader-thumb-btn ${idx === pageIdx ? 'active' : ''}`}
-              onClick={() => setPageIdx(idx)}
+              onClick={() => goToImage(idx)}
             >
               <img src={img.mediaUrl || ''} alt={img.name} loading="lazy" />
             </button>
@@ -492,6 +531,7 @@ export function ComicReaderModal({ session, onClose }: ComicReaderModalProps) {
           <button
             type="button"
             className="btn btn-sm"
+            disabled={layout === 'double-rtl' ? atEnd : atStart}
             onClick={layout === 'double-rtl' ? goNext : goPrev}
           >
             <ChevronLeft size={15} />
@@ -519,6 +559,7 @@ export function ComicReaderModal({ session, onClose }: ComicReaderModalProps) {
           <button
             type="button"
             className="btn btn-sm"
+            disabled={layout === 'double-rtl' ? atStart : atEnd}
             onClick={layout === 'double-rtl' ? goPrev : goNext}
           >
             {layout === 'double-rtl' ? '上一页' : '下一页'}

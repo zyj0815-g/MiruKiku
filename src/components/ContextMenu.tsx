@@ -160,7 +160,9 @@ export function ContextMenuProvider({ children }: { children: ReactNode }) {
         return;
       }
       setCoords({ left: e.clientX, top: e.clientY });
-      setMenu({ x: e.clientX, y: e.clientY, items });
+      const bounds = e.currentTarget instanceof HTMLElement ? e.currentTarget.getBoundingClientRect() : null;
+      const keyboard = e.detail === 0 && !e.clientX && !e.clientY && bounds;
+      setMenu({ x: keyboard ? bounds.left : e.clientX, y: keyboard ? bounds.bottom : e.clientY, items });
     },
     [],
   );

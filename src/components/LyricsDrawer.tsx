@@ -1,3 +1,4 @@
+import { useDialogFocus } from '../hooks/useDialogFocus';
 import {
   Archive,
   Captions,
@@ -21,7 +22,6 @@ import {
   SkipForward,
   Sliders,
   SlidersHorizontal,
-  Star,
   Volume1,
   Volume2,
   VolumeX,
@@ -33,12 +33,15 @@ import {
   useMemo,
   useRef,
   useState,
-  type MouseEvent,
 } from 'react';
-import { api, isTauriRuntime, pickSubtitlePath } from '../api/bridge';
+import { FavoriteButton } from './LibraryUI';
+import { useAppearance } from '../hooks/library';
+import { SeekBar } from './PlaybackDock';
+import { trackLabel } from '../hooks/album';
+import { isTauriRuntime, pickSubtitlePath } from '../api/bridge';
 import { useAudioPlayer } from '../hooks/useAudioPlayer';
 import type { MediaEntry, WorkDetail } from '../types';
-import { formatDuration } from '../utils/format';
+import { formatDuration, loopLabels } from '../utils/format';
 import { useContextMenu } from './ContextMenu';
 
 const SPEED_PRESETS = [0.5, 0.75, 0.9, 1.0, 1.15, 1.25, 1.5, 1.75, 2.0];
@@ -57,20 +60,28 @@ function prefersReducedMotion(): boolean {
 }
 
 interface LyricsDrawerProps {
-  onWorkUpdated?: (updated: WorkDetail) => void;
+  onOpen: (w: WorkDetail) => void;
+  onCast: (name: string) => void;
   onToast?: (msg: string, kind?: 'success' | 'error' | 'info') => void;
 }
 
 type OpenPopover = null | 'more' | 'subtitles' | 'subOptions';
 
-export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
+export function LyricsDrawer({ onOpen, onCast, onToast }: LyricsDrawerProps) {
   const player = useAudioPlayer();
   const [openPopover, setOpenPopover] = useState<OpenPopover>(null);
   const [asmrSubmenuOpen, setAsmrSubmenuOpen] = useState(false);
   const [showTotalDuration, setShowTotalDuration] = useState(false);
-  const [favBusy, setFavBusy] = useState(false);
+  const { options, change } = useAppearance();
   const activeLineRef = useRef<HTMLButtonElement | null>(null);
-  const sheetRef = useRef<HTMLElement | null>(null);
+  const sheetRef = useDialogFocus<HTMLElement>({
+    open: player.drawerOpen && !!player.currentTrack,
+    onEscape: () => {
+      if (asmrSubmenuOpen) setAsmrSubmenuOpen(false);
+      else if (openPopover) setOpenPopover(null);
+      else player.setDrawerOpen(false);
+    },
+  });
   const leftColRef = useRef<HTMLDivElement | null>(null);
   const coverFrameRef = useRef<HTMLDivElement | null>(null);
   const prevLeftRectRef = useRef<DOMRect | null>(null);
@@ -79,7 +90,9 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
   const prevVisibleRef = useRef<boolean>(false);
   const flipActiveRef = useRef<boolean>(false);
   const flipTimerRef = useRef<number | null>(null);
-  const flipEndListenerRef = useRef<((e: TransitionEvent) => void) | null>(null);
+  const flipEndListenerRef = useRef<((e: TransitionEvent) => void) | null>(
+    null,
+  );
   const closeTimerRef = useRef<number | null>(null);
   const sideTimerRef = useRef<number | null>(null);
   const topActionsTimerRef = useRef<number | null>(null);
@@ -249,13 +262,14 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
     (shouldBeOpen || (mounted && !reducedMotion)) &&
     Boolean(activeWork && activeTrack);
   const isClosing = !shouldBeOpen && mounted && !reducedMotion;
-  const hasAnyStatusBadgeForRect =
-    player.abLoop.a !== null ||
-    player.abLoop.b !== null ||
+  const abActive = player.abLoop.a !== null || player.abLoop.b !== null;
+  const sleepActive = player.sleepTimer.mode !== 'off';
+  const hasAnyStatusBadge =
+    abActive ||
+    sleepActive ||
     player.playbackRate !== 1 ||
-    player.sleepTimer.mode !== 'off' ||
     player.stereoPan !== 0 ||
-    Boolean(activeTrack?.audioFormat);
+    Boolean(activeTrack?.archivePath || activeTrack?.remoteWorkCode);
 
   // Keep cached rects accurate on resize (and avoid stale transforms mid-flight)
   useEffect(() => {
@@ -272,7 +286,7 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
     if (isVisible && !isClosing && !flipActiveRef.current) {
       captureRects();
     }
-  }, [activeTrack?.id, hasAnyStatusBadgeForRect, isVisible, isClosing, captureRects]);
+  }, [activeTrack?.id, hasAnyStatusBadge, isVisible, isClosing, captureRects]);
 
   // Pure-GPU FLIP animation when toggling right panel (centering cover & controls)
   useLayoutEffect(() => {
@@ -399,7 +413,12 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
       if (t >= cues[i].startSec) return i;
     }
     return 0;
-  }, [player.subtitle, player.activeCue, player.currentTime, player.subtitleOffsetSec]);
+  }, [
+    player.subtitle,
+    player.activeCue,
+    player.currentTime,
+    player.subtitleOffsetSec,
+  ]);
 
   useEffect(() => {
     if (!player.drawerOpen) {
@@ -409,56 +428,53 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
   }, [player.drawerOpen]);
 
   useEffect(() => {
-    if (!player.drawerOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        if (asmrSubmenuOpen) {
-          setAsmrSubmenuOpen(false);
-        } else if (openPopover) {
-          setOpenPopover(null);
-        } else {
-          player.setDrawerOpen(false);
-        }
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [player.drawerOpen, openPopover, asmrSubmenuOpen, player.setDrawerOpen]);
-
-  useEffect(() => {
     if (
       player.drawerOpen &&
       player.drawerTab === 'lyrics' &&
       activeLineRef.current
     ) {
-      activeLineRef.current.scrollIntoView({
-        behavior: 'smooth',
-        block: 'center',
+      const line = activeLineRef.current;
+      const pane = line.parentElement;
+      if (!pane) return;
+      // Only the lyrics pane scrolls. An ancestor can also scroll with scrollIntoView.
+      const row = line.getBoundingClientRect();
+      const bounds = pane.getBoundingClientRect();
+      pane.scrollTo({
+        top:
+          pane.scrollTop +
+          row.top -
+          bounds.top +
+          (row.height - bounds.height) / 2,
+        behavior: reducedMotion ? 'instant' : 'smooth',
       });
     }
-  }, [activeCueIndex, player.drawerOpen, player.drawerTab]);
+  }, [
+    activeCueIndex,
+    player.drawerOpen,
+    player.drawerTab,
+    options.size,
+    options.spacing,
+    reducedMotion,
+  ]);
 
   if (!isVisible || !activeWork || !activeTrack) return null;
 
-  const isFavorite = activeWork.userRating >= 5;
-  const progressPct =
-    player.duration > 0
-      ? Math.min(100, Math.max(0, (player.currentTime / player.duration) * 100))
-      : 0;
   const remainingSec = Math.max(0, player.duration - player.currentTime);
-  const abLeftPct =
-    player.abLoop.a !== null && player.duration > 0
-      ? (player.abLoop.a / player.duration) * 100
-      : null;
-  const abWidthPct =
-    player.abLoop.a !== null &&
-    player.abLoop.b !== null &&
-    player.duration > 0
-      ? ((player.abLoop.b - player.abLoop.a) / player.duration) * 100
-      : null;
 
-  const abActive = player.abLoop.a !== null || player.abLoop.b !== null;
-  const sleepActive = player.sleepTimer.mode !== 'off';
+  const { audioFormat, sampleRate, bitrateKbps } = activeTrack;
+  const quality = [
+    audioFormat?.trim(),
+    sampleRate && sampleRate > 0 ? `${sampleRate / 1000} kHz` : null,
+    bitrateKbps && bitrateKbps > 0 ? `${bitrateKbps} kbps` : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
+  const openAudioSettings = (event: React.MouseEvent<HTMLButtonElement>) => {
+    event.stopPropagation();
+    setOpenPopover('more');
+    setAsmrSubmenuOpen(true);
+  };
 
   const togglePopover = (p: Exclude<OpenPopover, null>) => {
     setOpenPopover((cur) => {
@@ -466,38 +482,6 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
       if (next !== 'more') setAsmrSubmenuOpen(false);
       return next;
     });
-  };
-
-  const handleScrub = (e: MouseEvent<HTMLDivElement>) => {
-    if (player.duration <= 0) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
-    player.seek(ratio * player.duration);
-  };
-
-  const handleToggleFavorite = async () => {
-    if (!player.work || favBusy) return;
-    if (player.work.id <= 0) {
-      onToast?.('请先将云端作品下载到本地媒体库后再设为喜爱', 'info');
-      return;
-    }
-    setFavBusy(true);
-    try {
-      const nextRating = isFavorite ? 0 : 5;
-      const updated = await api.updateWorkMetadata(player.work.id, {
-        userRating: nextRating,
-      });
-      player.updateWork(updated);
-      onWorkUpdated?.(updated);
-      onToast?.(
-        nextRating === 5 ? '已加入「喜爱作品」' : '已从「喜爱作品」移除',
-        'success',
-      );
-    } catch (e) {
-      onToast?.(String(e), 'error');
-    } finally {
-      setFavBusy(false);
-    }
   };
 
   const handleImportExternalSub = async () => {
@@ -509,28 +493,30 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
     }
   };
 
-  const hasAnyStatusBadge =
-    abActive ||
-    player.playbackRate !== 1 ||
-    sleepActive ||
-    player.stereoPan !== 0 ||
-    Boolean(activeTrack.audioFormat);
-
   const renderSidePanel = sideOpen || (sideMounted && !reducedMotion);
   const isSideExiting = !sideOpen && sideMounted && !reducedMotion;
   const activeSideTab =
     sideOpen && player.drawerTab !== 'none' ? player.drawerTab : lastSideTab;
-  const renderTopActions = lyricsTopOpen || (topActionsMounted && !reducedMotion);
-  const isTopActionsExiting = !lyricsTopOpen && topActionsMounted && !reducedMotion;
+  const renderTopActions =
+    lyricsTopOpen || (topActionsMounted && !reducedMotion);
+  const isTopActionsExiting =
+    !lyricsTopOpen && topActionsMounted && !reducedMotion;
 
   return (
     <section
       ref={sheetRef}
+      role="dialog"
+      aria-modal="true"
+      tabIndex={-1}
       className={`np-sheet ${isClosing ? 'is-closing' : ''}`}
       aria-label="全屏沉浸播放与同步歌词"
       aria-hidden={isClosing}
       onAnimationEnd={(e) => {
-        if (e.target === sheetRef.current && !isClosing && !flipActiveRef.current) {
+        if (
+          e.target === sheetRef.current &&
+          !isClosing &&
+          !flipActiveRef.current
+        ) {
           captureRects();
         }
       }}
@@ -552,7 +538,11 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
       <div className="np-ambient-scrim" aria-hidden="true" />
 
       {/* Drag region between back button and window controls */}
-      <div className="np-drag-region" data-tauri-drag-region aria-hidden="true" />
+      <div
+        className="np-drag-region"
+        data-tauri-drag-region
+        aria-hidden="true"
+      />
 
       {/* Top-left circular Liquid Glass Back button */}
       <button
@@ -633,9 +623,7 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
                   <>
                     <div className="mini-popover-divider" />
                     <div className="np-mounted-row">
-                      <span
-                        title={activeTrack.mountedSubtitlePath || ''}
-                      >
+                      <span title={activeTrack.mountedSubtitlePath || ''}>
                         已挂载：{activeTrack.mountedSubtitleName}
                       </span>
                       <button
@@ -673,8 +661,8 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
               className={`np-glass-circle ${
                 player.subtitleOffsetSec !== 0 ? 'is-active' : ''
               }`}
-              title="字幕时间轴偏移与浮动字幕设置"
-              aria-label="字幕时间轴偏移与浮动字幕设置"
+              title="字幕显示、时间轴与浮动字幕设置"
+              aria-label="字幕显示、时间轴与浮动字幕设置"
               aria-expanded={openPopover === 'subOptions'}
               onClick={() => togglePopover('subOptions')}
             >
@@ -683,6 +671,42 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
 
             {openPopover === 'subOptions' && (
               <div className="popover-menu np-popover below right wide">
+                <div className="caption-options">
+                  <label>
+                    字号
+                    <input
+                      type="range"
+                      aria-label="字幕字号"
+                      min={24}
+                      max={36}
+                      step={1}
+                      value={options.size}
+                      onChange={(e) => change({ size: e.target.valueAsNumber })}
+                    />
+                    {options.size}
+                  </label>
+                  <label>
+                    行距
+                    <select
+                      value={options.spacing}
+                      onChange={(e) => change({ spacing: e.target.value })}
+                    >
+                      <option value="tight">紧凑</option>
+                      <option value="normal">标准</option>
+                      <option value="loose">宽松</option>
+                    </select>
+                  </label>
+                  <label>
+                    对齐
+                    <select
+                      value={options.align}
+                      onChange={(e) => change({ align: e.target.value })}
+                    >
+                      <option value="left">左对齐</option>
+                      <option value="center">居中</option>
+                    </select>
+                  </label>
+                </div>
                 <div className="mini-popover-label">
                   时间轴偏移：{player.subtitleOffsetSec.toFixed(1)}s
                 </div>
@@ -726,7 +750,7 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
                       player.setShowFloatingLyric(e.target.checked)
                     }
                   />
-                  收起后在胶囊上方显示单行字幕
+                  收起后在播放栏上方显示单行字幕
                 </label>
                 {player.subtitle?.encoding && (
                   <div className="mini-popover-sub">
@@ -776,28 +800,44 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
           <div className="np-meta-row">
             <div className="np-meta-text">
               <h2 className="np-track-title" title={activeTrack.name}>
-                {activeTrack.name}
+                {trackLabel(activeTrack.name, player.currentIndex)}
               </h2>
               <div className="np-track-artist" title={activeWork.title}>
-                {activeWork.cvs.length > 0
-                  ? `${activeWork.cvs.join(' / ')} · ${activeWork.title}`
-                  : activeWork.title}
+                {activeWork.cvs.length > 0 && (
+                  <span className="np-track-cast">
+                    {activeWork.cvs.map((cv) => (
+                      <button
+                        key={cv}
+                        title={cv}
+                        onClick={() => {
+                          player.setDrawerOpen(false);
+                          onCast(cv);
+                        }}
+                      >
+                        {cv}
+                      </button>
+                    ))}
+                  </span>
+                )}
+                <button
+                  onClick={() => {
+                    player.setDrawerOpen(false);
+                    onOpen(activeWork);
+                  }}
+                >
+                  {activeWork.title}
+                </button>
               </div>
             </div>
 
-            <div className="np-meta-actions" onClick={(e) => e.stopPropagation()}>
-              <button
-                id="btn-np-favorite"
-                type="button"
-                className={`np-glass-circle sm ${isFavorite ? 'is-fav' : ''}`}
-                title={isFavorite ? '从喜爱作品移除' : '加入喜爱作品'}
-                aria-label={isFavorite ? '从喜爱作品移除' : '加入喜爱作品'}
-                aria-pressed={isFavorite}
-                disabled={favBusy}
-                onClick={() => void handleToggleFavorite()}
-              >
-                <Star size={16} fill={isFavorite ? 'currentColor' : 'none'} />
-              </button>
+            <div
+              className="np-meta-actions"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <FavoriteButton
+                work={activeWork}
+                className="np-glass-circle sm"
+              />
 
               <div className="popover-wrap">
                 <button
@@ -848,7 +888,13 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
                         aria-expanded={asmrSubmenuOpen}
                         onClick={() => setAsmrSubmenuOpen((v) => !v)}
                       >
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '7px' }}>
+                        <span
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '7px',
+                          }}
+                        >
                           <Sliders size={13} />
                           ASMR 声效与定时
                         </span>
@@ -856,9 +902,15 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
                       </button>
 
                       {asmrSubmenuOpen && (
-                        <div className="np-submenu-panel" role="menu" aria-label="ASMR 声效与定时">
+                        <div
+                          className="np-submenu-panel"
+                          role="menu"
+                          aria-label="ASMR 声效与定时"
+                        >
                           <div className="mini-popover-section">
-                            <div className="mini-popover-label">左右声道平衡 (ASMR)</div>
+                            <div className="mini-popover-label">
+                              左右声道平衡 (ASMR)
+                            </div>
                             <div className="mini-popover-slider-row">
                               <input
                                 type="range"
@@ -895,7 +947,9 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
                           <div className="mini-popover-divider" />
 
                           <div className="mini-popover-section">
-                            <div className="mini-popover-label">播放倍速与保调</div>
+                            <div className="mini-popover-label">
+                              播放倍速与保调
+                            </div>
                             <div className="mini-popover-row">
                               {SPEED_PRESETS.map((spd) => (
                                 <button
@@ -925,7 +979,9 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
                           <div className="mini-popover-divider" />
 
                           <div className="mini-popover-section">
-                            <div className="mini-popover-label">A-B 区间循环</div>
+                            <div className="mini-popover-label">
+                              A-B 区间循环
+                            </div>
                             <div className="mini-popover-row">
                               <button
                                 type="button"
@@ -1039,35 +1095,20 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
 
           {/* Scrubber + Elapsed / Remaining (-4:19) */}
           <div className="np-scrubber-block">
-            <div
-              className="np-scrubber-hit"
-              role="slider"
-              aria-label="播放进度"
-              aria-valuemin={0}
-              aria-valuemax={Math.round(player.duration)}
-              aria-valuenow={Math.round(player.currentTime)}
-              tabIndex={0}
-              onClick={handleScrub}
-              onKeyDown={(e) => {
-                if (e.key === 'ArrowLeft') player.skipBy(-5);
-                if (e.key === 'ArrowRight') player.skipBy(5);
-              }}
-            >
-              <div className="np-scrubber-rail">
-                {abLeftPct !== null && abWidthPct !== null && (
-                  <div
-                    className="np-scrubber-ab"
-                    style={{ left: `${abLeftPct}%`, width: `${abWidthPct}%` }}
-                  />
-                )}
-                <div
-                  className="np-scrubber-fill"
-                  style={{ width: `${progressPct}%` }}
-                />
-              </div>
-            </div>
+            <SeekBar />
             <div className="np-time-row">
               <span>{formatDuration(player.currentTime)}</span>
+              {quality && (
+                <button
+                  type="button"
+                  className="np-audio-quality"
+                  title={quality}
+                  aria-label={`${quality}，打开声效与定时设置`}
+                  onClick={openAudioSettings}
+                >
+                  {quality}
+                </button>
+              )}
               <button
                 type="button"
                 className="np-time-remaining-btn"
@@ -1086,11 +1127,12 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
             <button
               type="button"
               className={`np-transport-btn sm ${
-                player.loopMode === 'shuffle' ? 'is-active' : ''
+                player.shuffle ? 'is-active' : ''
               }`}
               title="随机 / 顺序切换"
               aria-label="随机播放"
-              onClick={player.cycleLoopMode}
+              aria-pressed={player.shuffle}
+              onClick={player.toggleShuffle}
             >
               <Shuffle size={18} />
             </button>
@@ -1116,7 +1158,11 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
               {player.isPlaying ? (
                 <Pause size={38} fill="currentColor" />
               ) : (
-                <Play size={38} fill="currentColor" style={{ marginLeft: '3px' }} />
+                <Play
+                  size={38}
+                  fill="currentColor"
+                  style={{ marginLeft: '3px' }}
+                />
               )}
             </button>
 
@@ -1137,8 +1183,8 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
                   ? 'is-active'
                   : ''
               }`}
-              title={`循环模式：${player.loopMode}`}
-              aria-label={`循环模式：${player.loopMode}`}
+              title={`循环模式：${loopLabels[player.loopMode]}`}
+              aria-label={`循环模式：${loopLabels[player.loopMode]}`}
               onClick={player.cycleLoopMode}
             >
               {player.loopMode === 'single' ? (
@@ -1179,34 +1225,90 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
             <Volume2 size={16} className="np-vol-high" aria-hidden="true" />
           </div>
 
-          {/* Active micro status badges (click to open ASMR submenu inside •••) */}
-          {hasAnyStatusBadge && (
-            <div className="np-bottom-left" onClick={(e) => e.stopPropagation()}>
-              <div
-                className="np-status-chips"
-                role="button"
-                tabIndex={0}
-                title="点击打开 ASMR 声效与定时设置"
-                onClick={() => {
-                  setOpenPopover('more');
-                  setAsmrSubmenuOpen(true);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    setOpenPopover('more');
-                    setAsmrSubmenuOpen(true);
-                  }
+          <div className="np-shortcuts" onClick={(e) => e.stopPropagation()}>
+            <label>
+              {player.playbackRate}×
+              <select
+                aria-label="播放速度"
+                value={player.playbackRate}
+                onChange={(e) => player.setPlaybackRate(Number(e.target.value))}
+              >
+                {SPEED_PRESETS.map((n) => (
+                  <option key={n} value={n}>
+                    {n}×
+                  </option>
+                ))}
+              </select>
+            </label>
+            <details>
+              <summary>声道平衡</summary>
+              <div className="popover-menu above">
+                <label>
+                  左
+                  <input
+                    type="range"
+                    min={-1}
+                    max={1}
+                    step={0.05}
+                    value={player.stereoPan}
+                    onChange={(e) =>
+                      player.setStereoPan(e.target.valueAsNumber)
+                    }
+                  />
+                  右
+                </label>
+                <button onClick={() => player.setStereoPan(0)}>恢复居中</button>
+              </div>
+            </details>
+            <button
+              title="依次设置 A 点、B 点和取消循环"
+              onClick={
+                player.abLoop.a === null
+                  ? player.setAbPointA
+                  : player.abLoop.b === null
+                    ? player.setAbPointB
+                    : player.clearAbLoop
+              }
+            >
+              {player.abLoop.a === null
+                ? 'A–B'
+                : player.abLoop.b === null
+                  ? '设置 B'
+                  : '取消 A–B'}
+            </button>
+            <label>
+              睡眠定时
+              <select
+                aria-label="睡眠定时"
+                value=""
+                onChange={(e) => {
+                  const v = e.target.value;
+                  if (v === 'off') player.clearSleepTimer();
+                  else if (v === 'end') player.setSleepEndOfTrack();
+                  else player.setSleepMinutes(Number(v));
                 }}
               >
-                {activeTrack.audioFormat && (
-                  <span className="np-micro-chip">
-                    {activeTrack.audioFormat}
-                    {activeTrack.sampleRate
-                      ? ` ${(activeTrack.sampleRate / 1000).toFixed(0)}k`
-                      : ''}
-                  </span>
-                )}
+                <option disabled value="">
+                  睡眠定时
+                </option>
+                {SLEEP_PRESETS.map((m) => (
+                  <option value={m} key={m}>
+                    {m} 分钟
+                  </option>
+                ))}
+                <option value="end">本轨结束</option>
+                <option value="off">取消定时</option>
+              </select>
+            </label>
+          </div>
+          {hasAnyStatusBadge && (
+            <div className="np-bottom-left">
+              <button
+                type="button"
+                className="np-status-chips"
+                title="点击打开 ASMR 声效与定时设置"
+                onClick={openAudioSettings}
+              >
                 {activeTrack.archivePath && (
                   <span className="np-micro-chip">
                     <Archive size={10} />
@@ -1237,7 +1339,7 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
                       : `R${Math.round(player.stereoPan * 100)}`}
                   </span>
                 )}
-              </div>
+              </button>
             </div>
           )}
         </div>
@@ -1246,54 +1348,94 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
         {renderSidePanel && (
           <div className={`np-right ${isSideExiting ? 'is-exiting' : ''}`}>
             {activeSideTab === 'lyrics' ? (
-              <div className="np-lyrics-scroll">
-                {!player.subtitle || player.subtitle.cues.length === 0 ? (
-                  <div className="np-empty-lyrics">
-                    <Captions size={38} />
-                    <h3>当前音轨暂无同步字幕</h3>
-                    <p>
-                      MiruKiku 会自动匹配文件夹或压缩包内的同名 .lrc / .vtt / .srt 字幕（支持 UTF-8 与 Shift_JIS），也可以直接挂载外挂字幕。
-                    </p>
-                    {isTauriRuntime() && (
-                      <button
-                        type="button"
-                        className="np-glass-pill-cta"
-                        onClick={() => void handleImportExternalSub()}
-                      >
-                        <FileUp size={15} />
-                        挂载外部 LRC / VTT / SRT 字幕
-                      </button>
-                    )}
-                  </div>
-                ) : (
-                  player.subtitle.cues.map((cue, idx) => {
-                    const isActive = idx === activeCueIndex;
-                    const dist =
-                      activeCueIndex >= 0
-                        ? Math.min(3, Math.abs(idx - activeCueIndex))
-                        : 0;
-                    return (
-                      <button
-                        key={cue.index}
-                        ref={isActive ? activeLineRef : undefined}
-                        type="button"
-                        data-dist={dist}
-                        className={`np-lyric-line ${isActive ? 'active' : ''}`}
-                        onClick={() =>
-                          player.seek(cue.startSec + player.subtitleOffsetSec)
-                        }
-                      >
-                        {cue.text}
-                      </button>
-                    );
-                  })
-                )}
-              </div>
+              <>
+                <div
+                  className="caption-modes"
+                  role="group"
+                  aria-label="字幕模式"
+                >
+                  <button
+                    aria-pressed={options.captions === 'immersive'}
+                    onClick={() => change({ captions: 'immersive' })}
+                  >
+                    沉浸
+                  </button>
+                  <button
+                    aria-pressed={options.captions === 'clear'}
+                    onClick={() => change({ captions: 'clear' })}
+                  >
+                    清晰
+                  </button>
+                  {player.subtitle && (
+                    <small>{player.subtitle.format?.toUpperCase()}</small>
+                  )}
+                </div>
+                <div
+                  className="np-lyrics-scroll"
+                  data-mode={options.captions}
+                  data-align={options.align}
+                  style={{
+                    gap:
+                      options.spacing === 'tight'
+                        ? 8
+                        : options.spacing === 'loose'
+                          ? 32
+                          : 19,
+                  }}
+                >
+                  {!player.subtitle || player.subtitle.cues.length === 0 ? (
+                    <div className="np-empty-lyrics">
+                      <Captions size={38} />
+                      <h3>当前音轨暂无同步字幕</h3>
+                      <p>
+                        MiruKiku 会自动匹配文件夹或压缩包内的同名 .lrc / .vtt /
+                        .srt 字幕（支持 UTF-8 与
+                        Shift_JIS），也可以直接挂载外挂字幕。
+                      </p>
+                      {isTauriRuntime() && (
+                        <button
+                          type="button"
+                          className="np-glass-pill-cta"
+                          onClick={() => void handleImportExternalSub()}
+                        >
+                          <FileUp size={15} />
+                          挂载外部 LRC / VTT / SRT 字幕
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    player.subtitle.cues.map((cue, idx) => {
+                      const isActive = idx === activeCueIndex;
+                      const dist =
+                        activeCueIndex >= 0
+                          ? Math.min(3, Math.abs(idx - activeCueIndex))
+                          : 0;
+                      return (
+                        <button
+                          key={cue.index}
+                          ref={isActive ? activeLineRef : undefined}
+                          type="button"
+                          data-dist={dist}
+                          style={{ fontSize: options.size }}
+                          className={`np-lyric-line ${isActive ? 'active' : ''}`}
+                          onClick={() =>
+                            player.seek(cue.startSec + player.subtitleOffsetSec)
+                          }
+                        >
+                          {cue.text}
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              </>
             ) : (
               <div className="np-queue-scroll">
                 <div className="np-queue-heading">
                   <span>正在播放队列</span>
-                  <span className="np-queue-count">{player.queue.length} 轨</span>
+                  <span className="np-queue-count">
+                    {player.queue.length} 轨
+                  </span>
                 </div>
                 {player.queue.map((track, idx) => {
                   const active = idx === player.currentIndex;
@@ -1327,9 +1469,22 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
                       <span className="np-queue-idx">
                         {String(idx + 1).padStart(2, '0')}
                       </span>
-                      <span className="np-queue-name">{track.name}</span>
-                      {track.matchedSubtitleId && (
-                        <span className="np-micro-chip">LRC</span>
+                      <span className="np-queue-name">
+                        {trackLabel(track.name, idx)}
+                      </span>
+                      {(track.matchedSubtitleId != null ||
+                        track.mountedSubtitleName) && (
+                        <span className="np-micro-chip">
+                          {(
+                            track.mountedSubtitleName ||
+                            activeWork.files.find(
+                              (f) => f.id === track.matchedSubtitleId,
+                            )?.name
+                          )
+                            ?.split('.')
+                            .pop()
+                            ?.toUpperCase() || '字幕'}
+                        </span>
                       )}
                       {track.durationSec ? (
                         <span className="np-queue-dur">
@@ -1356,8 +1511,12 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
           className={`np-glass-circle ${
             player.drawerTab === 'lyrics' ? 'is-solid' : ''
           }`}
-          title={player.drawerTab === 'lyrics' ? '关闭同步字幕' : '显示同步字幕'}
-          aria-label={player.drawerTab === 'lyrics' ? '关闭同步字幕' : '显示同步字幕'}
+          title={
+            player.drawerTab === 'lyrics' ? '关闭同步字幕' : '显示同步字幕'
+          }
+          aria-label={
+            player.drawerTab === 'lyrics' ? '关闭同步字幕' : '显示同步字幕'
+          }
           aria-pressed={player.drawerTab === 'lyrics'}
           onClick={() => {
             if (!flipActiveRef.current) captureRects();
@@ -1375,7 +1534,9 @@ export function LyricsDrawer({ onWorkUpdated, onToast }: LyricsDrawerProps) {
             player.drawerTab === 'queue' ? 'is-solid' : ''
           }`}
           title={player.drawerTab === 'queue' ? '关闭播放队列' : '显示播放队列'}
-          aria-label={player.drawerTab === 'queue' ? '关闭播放队列' : '显示播放队列'}
+          aria-label={
+            player.drawerTab === 'queue' ? '关闭播放队列' : '显示播放队列'
+          }
           aria-pressed={player.drawerTab === 'queue'}
           onClick={() => {
             if (!flipActiveRef.current) captureRects();

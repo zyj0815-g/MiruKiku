@@ -46,6 +46,8 @@ pub struct WorkSummary {
     pub play_count: i64,
     pub last_played_at: Option<String>,
     pub last_track_id: Option<i64>,
+    pub last_track_name: Option<String>,
+    pub last_track_duration_sec: Option<f64>,
     pub last_position_sec: f64,
     pub metadata_scraped: bool,
     #[serde(default)]
@@ -57,6 +59,8 @@ pub struct WorkSummary {
     pub collections: Vec<i64>,
     #[serde(default)]
     pub is_cloud_only: bool,
+    #[serde(default)]
+    pub is_downloaded: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,6 +182,8 @@ pub struct WorkQuery {
     pub has_subtitles: Option<bool>,
     pub is_archive: Option<bool>,
     pub only_recent: Option<bool>,
+    pub only_favorites: Option<bool>,
+    pub random_seed: Option<u64>,
     pub sort_by: Option<String>, // "created_at" | "release_date" | "last_played_at" | "user_rating" | "dlsite_rating" | "work_code" | "title" | "random"
     pub sort_dir: Option<String>, // "asc" | "desc"
     pub limit: Option<i64>,

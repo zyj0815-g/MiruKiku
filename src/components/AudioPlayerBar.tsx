@@ -85,6 +85,9 @@ export function AudioPlayerBar({ onIdlePlay }: AudioPlayerBarProps) {
 
         {/* Left: Transport controls matching Screenshot 2 */}
         <div className="mini-capsule-transport">
+          <button type="button" className="mini-icon-btn sm" title="随机播放" aria-label="随机播放" aria-pressed={player.shuffle} onClick={player.toggleShuffle}>
+            <Shuffle size={15} className={player.shuffle?'is-accent':''}/>
+          </button>
           <button
             type="button"
             className="mini-icon-btn sm"
@@ -95,8 +98,7 @@ export function AudioPlayerBar({ onIdlePlay }: AudioPlayerBarProps) {
           >
             {player.loopMode === 'single' ? (
               <Repeat1 size={15} className="is-accent" />
-            ) : player.loopMode === 'shuffle' ? (
-              <Shuffle size={15} className="is-accent" />
+
             ) : (
               <Repeat
                 size={15}

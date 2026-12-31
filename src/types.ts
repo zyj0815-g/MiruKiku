@@ -60,6 +60,8 @@ export interface WorkSummary {
   playCount: number;
   lastPlayedAt: string | null;
   lastTrackId: number | null;
+  lastTrackName?: string | null;
+  lastTrackDurationSec?: number | null;
   lastPositionSec: number;
   metadataScraped: boolean;
   titleLocked?: boolean;
@@ -69,6 +71,7 @@ export interface WorkSummary {
   tags: string[];
   collections: number[];
   isCloudOnly?: boolean;
+  isDownloaded?: boolean;
 }
 
 export interface MediaEntry {
@@ -166,6 +169,8 @@ export interface WorkQuery {
   hasSubtitles?: boolean;
   isArchive?: boolean;
   onlyRecent?: boolean;
+  onlyFavorites?: boolean;
+  randomSeed?: number;
   sortBy?:
     | 'created_at'
     | 'release_date'

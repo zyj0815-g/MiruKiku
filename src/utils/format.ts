@@ -1,10 +1,17 @@
 import type {
   AgeRating,
+  DownloadTaskState,
   FileTreeNode,
   MediaEntry,
   ProgressStatus,
   WorkType,
 } from '../types';
+
+export const loopLabels = {list:'列表循环',single:'单曲循环',sequential:'顺序播放'};
+export const running = (task: DownloadTaskState) => !['completed','failed','cancelled'].includes(task.status);
+export function imageResumeIndex(images: MediaEntry[], lastTrackId: number | null) {
+  return Math.max(0, images.findIndex((image) => image.id === lastTrackId));
+}
 
 export function formatDuration(seconds: number | null | undefined): string {
   if (!seconds || !Number.isFinite(seconds) || seconds < 0) return '00:00';
