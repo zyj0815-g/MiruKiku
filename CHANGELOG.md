@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2027-01-01
+
+### Changed
+
+- 应用侧栏、Windows 主程序和安装程序统一使用新的透明角色图标。侧栏保留完整的光环与双手。
+
+### Fixed
+
+- 修复更换图标后，Windows 增量构建可能仍在主程序中嵌入旧图标的问题。
+
 ## [0.3.0] - 2027-01-01
 
 此版本包含媒体库、作品详情和播放器重构。首次升级时，已有五星作品会一次性加入「我的喜爱」，原评分保留。升级前可按[使用手册](docs/USER_GUIDE.md#备份与迁移)备份数据库。

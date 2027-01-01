@@ -9,7 +9,7 @@ MiruKiku 是一款管理本地媒体和 DLsite 已购作品的 Windows 桌面应
 
 [中文使用手册](docs/USER_GUIDE.md) · [更新日志](CHANGELOG.md) · [界面重构与回归记录](docs/UI_REFACTOR_AUDIT.md) · [下载已发布版本](https://github.com/zyj0815-g/MiruKiku/releases)
 
-> [下载 MiruKiku v0.3.0](https://github.com/zyj0815-g/MiruKiku/releases/tag/v0.3.0) · Windows x64 安装版、MSI 和免安装版。首次升级时已有五星作品会自动加入「我的喜爱」，原评分保留。
+> [下载 MiruKiku v0.3.1](https://github.com/zyj0815-g/MiruKiku/releases/tag/v0.3.1) · Windows x64 安装版、MSI 和免安装版。此版本更新了应用和安装程序图标。
 
 ## 新版界面
 
