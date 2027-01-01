@@ -121,7 +121,7 @@
 .rail-logo img {
   width: 34px;
   height: 34px;
-  border-radius: 9px;
+  object-fit: contain;
 }
 .media-rail header > button:last-child,
 .library-toolbar button,
